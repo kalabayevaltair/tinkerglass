@@ -43,8 +43,7 @@
   <div class="top">
     <span class="mod-icon"><Icon name={icon} size={22} /></span>
     <div class="heading">
-      <h3>{#if detailHref}<a href={detailHref} target={onselect ? "_blank" : undefined}
-        rel={onselect ? "noopener" : undefined} aria-label={onselect ? `${name} details (opens in a new tab)` : undefined}>{name}</a>{:else}{name}{/if}</h3>
+      <h3>{#if detailHref}<a href={detailHref}>{name}</a>{:else}{name}{/if}</h3>
       {#if manifest?.authors?.length}<p class="byline">by <AuthorLinks authors={manifest.authors} /></p>{/if}
     </div>
     {#if onselect}

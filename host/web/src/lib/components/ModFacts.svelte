@@ -24,7 +24,8 @@
 
 <div class="facts">
   <ModStats {stars} {downloads} {attestations} {trust} />
-  {#if sourceUrl}<a class="fact link" href={source && tag ? modReleaseUrl(source, tag) : sourceUrl}>{#if github}<Icon name="github" size={14} />{/if} {github ? "GitHub" : "Source"} ↗</a>{/if}
+  {#if sourceUrl}<a class="fact link" href={source && tag ? modReleaseUrl(source, tag) : sourceUrl}
+    target={github ? "_blank" : undefined} rel={github ? "noopener noreferrer" : undefined}>{#if github}<Icon name="github" size={14} />{/if} {github ? "GitHub" : "Source"} ↗</a>{/if}
   {#if maturity !== "stable"}<span class="fact warn">{maturityLabel(maturity)}</span>{/if}
 </div>
 

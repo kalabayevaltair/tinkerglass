@@ -14,7 +14,9 @@
 {#each authors as author, i}{i ? ", " : ""}{typeof author === "string" ? author : author.name}{#if typeof author !== "string"}
     {#if author.email}<a class="author-link" href={`mailto:${author.email}`} aria-label={`${author.name}: email`} title="Email"><Icon name="mail" size={14} /></a>{/if}
     {#each fields as field}{@const url = safeModLink(author[field.key])}
-      {#if url}<a class="author-link" href={url} aria-label={`${author.name}: ${field.label}`} title={field.label}><Icon name={field.icon} size={14} /></a>{/if}
+      {#if url}<a class="author-link" href={url} target={field.key === "github" ? "_blank" : undefined}
+        rel={field.key === "github" ? "noopener noreferrer" : undefined}
+        aria-label={`${author.name}: ${field.label}`} title={field.label}><Icon name={field.icon} size={14} /></a>{/if}
     {/each}
   {/if}{/each}
 
