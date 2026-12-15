@@ -362,8 +362,8 @@
           {preview.downgrade
             ? "Downgrade permanently"
             : preview.snapshot?.ram
-              ? "End try and install this plan"
-              : "Install this plan"}
+              ? "End try and install permanently"
+              : "Install permanently"}
         </button>
         <button
           onclick={() => apply(true)}
