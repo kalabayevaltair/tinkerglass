@@ -1,4 +1,5 @@
 import { authorNames, modMaturity, supportsFirmware, type Manifest, type ModMaturity } from "#core/mod/manifest.ts";
+import type { Bundle } from "#core/bundle.ts";
 import { device } from "#core/contract.ts";
 import { compareModCounts, type KnownMod } from "#core/mod/proxy.ts";
 import type { ModSource } from "#core/mod/source.ts";
@@ -6,19 +7,56 @@ import type { InstalledMod } from "#core/mod/installed.ts";
 import { matchesTrust, type ModTrust, type TrustRole } from "#core/mod/trust.ts";
 import { gt, prerelease, rcompare, satisfies, valid } from "semver";
 
+export interface LocalCheckout { id: string; directory: string; manifest?: Manifest; sha256?: string }
+
 export type ListedMod =
-  | { kind: "local"; mod: { id: string; directory: string; manifest?: Manifest } }
+  | { kind: "local"; mod: LocalCheckout }
   | { kind: "installed"; mod: InstalledMod }
-  | { kind: "remote"; mod: KnownMod & { trust?: ModTrust }; local?: { id: string; directory: string; manifest?: Manifest } };
+  | { kind: "remote"; mod: KnownMod & { trust?: ModTrust }; local?: LocalCheckout };
 
 export const LOCAL_VERSION = "local";
+export const INSTALLED_LOCAL_VERSION = "installed-local";
 
 export interface VersionOption { value: string; label: string; disabled?: boolean }
 
-/** Dropdown entries: the releases of one mod (newest first), then its local checkout. */
+export function localCheckoutSha256(bundle: Bundle | null, id: string): string | undefined {
+  const bytes = bundle?.files.get(`mods/${id}/${device.files.mod_release}`);
+  if (!bytes) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) &&
+        "local" in parsed && parsed.local === true &&
+        "sha256" in parsed && typeof parsed.sha256 === "string") {
+      return parsed.sha256;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+export function isSameLocalBuild(
+  installed: Pick<InstalledMod, "local"> | undefined,
+  local: Pick<LocalCheckout, "sha256"> | undefined,
+): boolean {
+  return !!installed?.local?.sha256 && !!local?.sha256 && installed.local.sha256 === local.sha256;
+}
+
+export function hasLocalUpdate(
+  installed: Pick<InstalledMod, "version" | "local"> | undefined,
+  local: Pick<LocalCheckout, "manifest" | "sha256"> | undefined,
+): boolean {
+  if (!installed?.local || !local?.manifest) return false;
+  if (local.sha256) return installed.local.sha256 !== local.sha256;
+  return installed.version !== local.manifest.version;
+}
+
+/** Dropdown entries: the releases of one mod (newest first), then its local checkout / installed local build. */
 export function versionOptions(
   releases: (Pick<KnownMod, "tag" | "version" | "sha256"> & { yanked?: string })[],
-  isInstalled: (release: Pick<KnownMod, "tag" | "sha256">) => boolean, local?: { manifest?: Manifest },
+  isInstalled: (release: Pick<KnownMod, "tag" | "sha256">) => boolean,
+  local?: { manifest?: Manifest; sha256?: string },
+  installedLocal?: Pick<InstalledMod, "version" | "local">,
 ): VersionOption[] {
   const latest = releases.find((mod) => mod.yanked === undefined && !prerelease(mod.version));
   const options = releases.map((mod): VersionOption => {
@@ -26,7 +64,20 @@ export function versionOptions(
     const variant = releases.filter((other) => other.tag === mod.tag).length > 1 ? ` · ${mod.sha256}` : "";
     return { value: modVariantKey(mod), label: `v${mod.version}${notes.length ? ` (${notes.join(", ")})` : ""}${variant}` };
   });
-  if (local) options.push({ value: LOCAL_VERSION, label: local.manifest ? `v${local.manifest.version} (local)` : "Local checkout" });
+  if (local && installedLocal?.local && isSameLocalBuild(installedLocal, local)) {
+    options.push({ value: LOCAL_VERSION, label: `v${local.manifest?.version ?? installedLocal.version} (local, installed)` });
+  } else {
+    if (local) {
+      const rebuilt = !!installedLocal?.local && local.manifest?.version === installedLocal.version;
+      options.push({
+        value: LOCAL_VERSION,
+        label: local.manifest ? `v${local.manifest.version} (${rebuilt ? "local, rebuilt" : "local"})` : "Local checkout",
+      });
+    }
+    if (installedLocal?.local) {
+      options.push({ value: INSTALLED_LOCAL_VERSION, label: `v${installedLocal.version} (installed, local)` });
+    }
+  }
   return options;
 }
 

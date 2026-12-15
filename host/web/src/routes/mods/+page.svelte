@@ -17,7 +17,7 @@
   async function loadLocalMods() {
     localError = "";
     try {
-      await app.loadBundle();
+      await app.loadLiveBundle();
     } catch (e) {
       localError = e instanceof Error ? e.message : String(e);
     }

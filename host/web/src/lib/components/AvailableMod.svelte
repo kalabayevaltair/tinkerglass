@@ -25,8 +25,8 @@
     /** an install from before the marketplace or local build: what happens to it */
     migration?: "migrate" | "remove" | "unlisted" | "local-untrusted";
     yanked?: string;
-    /** a newer release of this installed mod: its version, and whether it is chosen */
-    update?: { version: string; chosen: boolean };
+    /** a newer release or local build of this installed mod: its version, and whether it is chosen */
+    update?: { version: string; chosen: boolean; rebuilt?: boolean };
     local?: boolean;
     selected?: boolean;
     disabled?: boolean;
@@ -58,7 +58,7 @@
     <p class="summary">{manifest.summary}</p>
     <div class="meta">
     <VersionSelect options={versions} value={versionValue} onchange={onversion} {disabled}>
-      {#snippet note()}{#if update}<span class="badge">{update.chosen ? `updating to ${update.version}` : `${update.version} available`}</span>{/if}{/snippet}
+      {#snippet note()}{#if update}<span class="badge">{update.rebuilt ? (update.chosen ? `updating to rebuilt ${update.version}` : "new local build") : update.chosen ? `updating to ${update.version}` : `${update.version} available`}</span>{/if}{/snippet}
     </VersionSelect>
     <ModFacts {manifest} {source} {tag} {stars} {downloads} {attestations} {trust} />
     </div>

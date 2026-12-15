@@ -9,6 +9,7 @@
   import {
     DEFAULT_MODS,
     isLegacyMod,
+    localCheckoutSha256,
     marketplaceSelection,
     modSelectionKey,
     modVariantKey,
@@ -34,6 +35,7 @@
       directory,
       manifest: app.bundle?.meta.mods.find((mod) => mod.manifest.id === id)
         ?.manifest,
+      sha256: localCheckoutSha256(app.bundle, id),
     })),
   );
   const selected = $derived(marketplaceDraft.selectedMods.map(modSelectionKey));
@@ -66,7 +68,7 @@
   }
   onMount(() => {
     void loadInstalled();
-    if (localMods.length) void app.loadBundle().catch(() => {});
+    if (localMods.length) void app.loadLiveBundle().catch(() => {});
   });
   onDestroy(() => {
     void app.releaseMarketplace();
@@ -135,6 +137,7 @@
   }
   function keepVersion(id: string) {
     marketplaceDraft.selectedMods = marketplaceDraft.selectedMods.filter((mod) => mod.id !== id);
+    marketplaceDraft.selectedLocal = marketplaceDraft.selectedLocal.filter((item) => item !== id);
     marketplaceDraft.remove = marketplaceDraft.remove.filter((item) => item !== id);
     marketplaceDraft.preview = null;
   }
@@ -288,9 +291,6 @@
         <h2 id="review-heading">Review changes</h2>
         <p class="small muted">Check the exact plan before anything is installed.</p>
       </div>
-      {#if marketplaceDraft.selectedLocal.length}<p class="small muted">
-          Local checkouts can only be tried until restart.
-        </p>{/if}
       <div class="row">
         <button
           class="primary"
@@ -350,21 +350,21 @@
         endsTry={!!preview.snapshot?.ram}
       />
       <div class="row">
-        {#if !preview.localBuild}<button
-            class:primary={!preview.downgrade}
-            class:danger={!!preview.downgrade}
-            onclick={() => apply(false)}
-            disabled={busy ||
-              adding ||
-              !!app.busy ||
-              !!app.legacy?.running}
-          >
-            {preview.downgrade
-              ? "Downgrade permanently"
-              : preview.snapshot?.ram
-                ? "End try and install this plan"
-                : "Install this plan"}
-          </button>{/if}
+        <button
+          class:primary={!preview.downgrade}
+          class:danger={!!preview.downgrade}
+          onclick={() => apply(false)}
+          disabled={busy ||
+            adding ||
+            !!app.busy ||
+            !!app.legacy?.running}
+        >
+          {preview.downgrade
+            ? "Downgrade permanently"
+            : preview.snapshot?.ram
+              ? "End try and install this plan"
+              : "Install this plan"}
+        </button>
         <button
           onclick={() => apply(true)}
           disabled={busy ||

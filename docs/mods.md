@@ -320,7 +320,7 @@ use `/mod/local/<directory>` (or `/mod/local` for a checkout at `mods/`). Instal
 mod details require the goggles to remain connected in the app. The bundled proxy supports only github.com; the host-keyed
 proxy API can add other adapters later.
 On a local development server, checkout and remote mods share the catalogue. Enable untrusted
-mods to select checkouts; a plan containing a checkout can only be tried until restart.
+mods to select checkouts; a plan containing a checkout can be installed persistently or tried until restart.
 Other plans use only the platform from the local bundle.
 The review
 shows the final mod changes and warns about experimental mods and third-party releases or ZIPs.

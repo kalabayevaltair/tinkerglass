@@ -5,7 +5,7 @@ import { modSource } from "../../core/src/mod/source.ts";
 import type { Bundle } from "../../core/src/bundle.ts";
 import type { InstalledMods } from "../../core/src/mod/installed.ts";
 import type { KnownMod } from "../../core/src/mod/proxy.ts";
-import { availableUpdates, catalogChoices, catalogReleases, compatibleManifest, compatibleReleases, filterMods, isInstalledRelease, isLegacyMod, marketplaceSelection, modSelectionKey, modVariantKey, spdxLicenseUrl, versionOptions, type ListedMod } from "../src/lib/mod-catalog.ts";
+import { availableUpdates, catalogChoices, catalogReleases, compatibleManifest, compatibleReleases, filterMods, hasLocalUpdate, INSTALLED_LOCAL_VERSION, isInstalledRelease, isLegacyMod, isSameLocalBuild, LOCAL_VERSION, localCheckoutSha256, marketplaceSelection, modSelectionKey, modVariantKey, spdxLicenseUrl, versionOptions, type ListedMod } from "../src/lib/mod-catalog.ts";
 import { changeAction, platformAction, reviewWarnings } from "../src/lib/mod-review.ts";
 import { loadModDetails, type ModDetailsTarget } from "../src/lib/mod-details.ts";
 import { highlightJson } from "../src/lib/json-highlight.ts";
@@ -46,6 +46,63 @@ test("version options mark the latest and installed releases and append the loca
   const origin: ListedMod = { kind: "remote", mod: newest, local: { id: "alpha", directory: "alpha" } };
   assert.equal(filterMods([origin], "", "local", "all", "name").length, 1);
   assert.equal(filterMods([origin], "", "remote", "all", "name").length, 1);
+});
+
+test("local checkout update detection distinguishes identical, version-bumped, and same-version rebuilt builds", () => {
+  const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
+  const sha = "a".repeat(64);
+  const sha2 = "b".repeat(64);
+  const bundle: Bundle = {
+    source: "local",
+    files: new Map([
+      ["mods/alpha/release.json", encode({ schema: 1, local: true, sha256: sha, mod: {} })],
+      ["mods/nonlocal/release.json", encode({ schema: 1, local: false, sha256: sha, mod: {} })],
+      ["mods/badjson/release.json", new TextEncoder().encode("{not-json")],
+    ]),
+    meta: { schema: 1, name: "tinkerglass", version: "0.1.0", sdk: "1.0.0", runtime: { files: [] }, mods: [] },
+  };
+  assert.equal(localCheckoutSha256(bundle, "alpha"), sha);
+  assert.equal(localCheckoutSha256(bundle, "nonlocal"), undefined);
+  assert.equal(localCheckoutSha256(bundle, "missing"), undefined);
+  assert.equal(localCheckoutSha256(bundle, "badjson"), undefined);
+  assert.equal(localCheckoutSha256(null, "alpha"), undefined);
+
+  const installedSame = { id: "alpha", version: "0.3.0", local: { sha256: sha, meta: { schema: 1 as const, sdk: "1.0.0", manifest: manifest("alpha", "0.3.0"), files: [] } } };
+  const installedOld = { id: "alpha", version: "0.2.1", local: { sha256: sha, meta: { schema: 1 as const, sdk: "1.0.0", manifest: manifest("alpha", "0.2.1"), files: [] } } };
+  const installedRemote = { id: "alpha", version: "0.2.1", release: { identity: { schema: 1 as const, source: "https://github.com/owner/example", tag: "v0.2.1", sha256: sha, releaseId: 1, assetId: 2 }, manifest: manifest("alpha", "0.2.1"), files: [] } };
+
+  const checkout030 = { manifest: manifest("alpha", "0.3.0"), sha256: sha2 };
+  const checkoutSame = { manifest: manifest("alpha", "0.3.0"), sha256: sha };
+
+  assert.equal(isSameLocalBuild(installedSame, checkoutSame), true);
+  assert.equal(isSameLocalBuild(installedSame, checkout030), false);
+  assert.equal(isSameLocalBuild(installedRemote, checkoutSame), false);
+
+  assert.equal(hasLocalUpdate(installedSame, checkoutSame), false);
+  assert.equal(hasLocalUpdate(installedOld, checkout030), true);
+  assert.equal(hasLocalUpdate(installedSame, checkout030), true);
+  assert.equal(hasLocalUpdate(installedRemote, checkout030), false);
+  assert.equal(hasLocalUpdate(installedOld, { manifest: manifest("alpha", "0.3.0") }), true);
+  assert.equal(hasLocalUpdate(installedSame, { manifest: manifest("alpha", "0.3.0") }), false);
+
+  assert.deepEqual(
+    versionOptions([], () => false, checkoutSame, installedSame),
+    [{ value: LOCAL_VERSION, label: "v0.3.0 (local, installed)" }],
+  );
+  assert.deepEqual(
+    versionOptions([], () => false, checkout030, installedOld),
+    [
+      { value: LOCAL_VERSION, label: "v0.3.0 (local)" },
+      { value: INSTALLED_LOCAL_VERSION, label: "v0.2.1 (installed, local)" },
+    ],
+  );
+  assert.deepEqual(
+    versionOptions([], () => false, checkout030, installedSame),
+    [
+      { value: LOCAL_VERSION, label: "v0.3.0 (local, rebuilt)" },
+      { value: INSTALLED_LOCAL_VERSION, label: "v0.3.0 (installed, local)" },
+    ],
+  );
 });
 
 test("catalog filters and sorts metadata without treating missing stars as zero", () => {

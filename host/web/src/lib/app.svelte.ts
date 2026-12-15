@@ -214,6 +214,19 @@ class App {
     return this.bundle;
   }
 
+  async loadLiveBundle(): Promise<Bundle> {
+    if (import.meta.env.DEV && import.meta.env.VITE_TG_LIVE_BUNDLE) {
+      try {
+        const response = await this.liveBundle();
+        this.bundle = await readBundle(new Uint8Array(await response.arrayBuffer()), SOURCE);
+        return this.bundle;
+      } catch {
+        return this.loadBundle();
+      }
+    }
+    return this.loadBundle();
+  }
+
   /** Run one operation: `busy` names it (an update waits for it, see UpdateNotice), errors
    *  end up in `error`. Nested calls keep the outer label. */
   private async guard(label: string, fn: () => Promise<void>) {
@@ -677,6 +690,7 @@ class App {
       bundleRevision = response.headers.get("x-tg-revision") ?? undefined;
       if (!bundleRevision) throw new Error("local bundle has no revision");
       bundle = await readBundle(new Uint8Array(await response.arrayBuffer()), SOURCE);
+      this.bundle = bundle;
     } else {
       bundle = await this.loadBundle();
     }
@@ -752,7 +766,7 @@ class App {
         throw new Error("preview the plan first: installing persistently ends the temporary install");
       if (confirmed?.downgrade && (!this.devMode || !opts.downgrade))
         throw new Error("platform downgrades require Developer mode and an explicit downgrade confirmation");
-      if (confirmed?.localBuild && (!opts.ram || !localModIds.length)) throw new Error("local previews are only valid for temporary installs");
+      if (confirmed?.localBuild && !localModIds.length) throw new Error("local mods are only available from the local development server");
       if (confirmed?.localBuild) await this.checkLocalRevision(confirmed);
       if (confirmed) {
         if (JSON.stringify(snapshot) !== JSON.stringify(confirmed.snapshot))
