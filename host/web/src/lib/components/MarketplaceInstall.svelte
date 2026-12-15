@@ -2,10 +2,10 @@
   import { onDestroy, onMount } from "svelte";
   import { goto } from "$app/navigation";
   import { resolve } from "$app/paths";
-  import { app, localMods, type MarketplacePreview } from "#web/app.svelte.ts";
+  import { app, localMods } from "#web/app.svelte.ts";
+  import { marketplaceDraft } from "#web/marketplace-draft.svelte.ts";
   import { fitsRamInstall } from "#core/plan.ts";
   import type { KnownMod } from "#core/mod/proxy.ts";
-  import type { InstalledMods } from "#core/mod/installed.ts";
   import {
     DEFAULT_MODS,
     isLegacyMod,
@@ -20,19 +20,14 @@
   import ModReview from "./ModReview.svelte";
   import UsbClaimNote from "./UsbClaimNote.svelte";
 
-  let selectedMods = $state<KnownMod[]>([]);
-  let selectedLocal = $state<string[]>([]);
-  let files = $state<File[]>([]);
-  let remove = $state<string[]>([]);
   let busy = $state(false);
   let adding = $state(false);
   let error = $state("");
   let catalogRevision = $state(0);
-  let preview = $state<MarketplacePreview | null>(null);
-  let snapshot = $state<InstalledMods | null>(null);
-  let snapshotLoading = $state(true);
+  let snapshotLoading = $state(marketplaceDraft.snapshot === null);
   let snapshotError = $state("");
-  const installed = $derived(snapshot?.mods ?? []);
+  let fileInput = $state<HTMLInputElement | null>(null);
+  const installed = $derived(marketplaceDraft.snapshot?.mods ?? []);
   const locals = $derived(
     localMods.map(({ id, directory }) => ({
       id,
@@ -41,21 +36,28 @@
         ?.manifest,
     })),
   );
-  const selected = $derived(selectedMods.map(modSelectionKey));
+  const selected = $derived(marketplaceDraft.selectedMods.map(modSelectionKey));
   const selectedVariants = $derived(
     Object.fromEntries(
-      selectedMods.map((mod) => [modSelectionKey(mod), modVariantKey(mod)]),
+      marketplaceDraft.selectedMods.map((mod) => [modSelectionKey(mod), modVariantKey(mod)]),
     ),
   );
   const sources = $derived([
-    ...new Set(selectedMods.map((mod) => mod.source.url)),
+    ...new Set(marketplaceDraft.selectedMods.map((mod) => mod.source.url)),
   ]);
 
+  $effect(() => {
+    if (!fileInput || !marketplaceDraft.files.length || typeof DataTransfer === "undefined") return;
+    const dt = new DataTransfer();
+    for (const file of marketplaceDraft.files) dt.items.add(file);
+    fileInput.files = dt.files;
+  });
+
   async function loadInstalled() {
-    snapshotLoading = true;
+    if (marketplaceDraft.snapshot === null) snapshotLoading = true;
     snapshotError = "";
     try {
-      snapshot = await app.installedSnapshot();
+      marketplaceDraft.snapshot = await app.installedSnapshot();
     } catch (e) {
       snapshotError = e instanceof Error ? e.message : String(e);
     } finally {
@@ -75,25 +77,25 @@
       mod,
       isSelected,
       installed,
-      selectedMods,
-      remove,
+      marketplaceDraft.selectedMods,
+      marketplaceDraft.remove,
     );
-    selectedMods = next.requests;
-    remove = next.removed;
-    selectedLocal = selectedLocal.filter((id) => id !== mod.id);
-    preview = null;
+    marketplaceDraft.selectedMods = next.requests;
+    marketplaceDraft.remove = next.removed;
+    marketplaceDraft.selectedLocal = marketplaceDraft.selectedLocal.filter((id) => id !== mod.id);
+    marketplaceDraft.preview = null;
   }
   function toggleLocal(id: string) {
-    const wasSelected = selectedLocal.includes(id);
-    selectedLocal = wasSelected
-      ? selectedLocal.filter((item) => item !== id)
-      : [...selectedLocal, id];
-    selectedMods = selectedMods.filter((item) => item.id !== id);
-    remove =
+    const wasSelected = marketplaceDraft.selectedLocal.includes(id);
+    marketplaceDraft.selectedLocal = wasSelected
+      ? marketplaceDraft.selectedLocal.filter((item) => item !== id)
+      : [...marketplaceDraft.selectedLocal, id];
+    marketplaceDraft.selectedMods = marketplaceDraft.selectedMods.filter((item) => item.id !== id);
+    marketplaceDraft.remove =
       wasSelected && installed.some((item) => item.id === id)
-        ? [...new Set([...remove, id])]
-        : remove.filter((item) => item !== id);
-    preview = null;
+        ? [...new Set([...marketplaceDraft.remove, id])]
+        : marketplaceDraft.remove.filter((item) => item !== id);
+    marketplaceDraft.preview = null;
   }
   function selectVersion(mod: KnownMod) {
     const key = modSelectionKey(mod);
@@ -103,50 +105,50 @@
     );
     if (
       selected.includes(key) ||
-      (previous && !remove.includes(mod.id) && !selectedLocal.includes(mod.id))
+      (previous && !marketplaceDraft.remove.includes(mod.id) && !marketplaceDraft.selectedLocal.includes(mod.id))
     ) {
-      selectedMods = selectedMods.filter((item) => item.id !== mod.id);
+      marketplaceDraft.selectedMods = marketplaceDraft.selectedMods.filter((item) => item.id !== mod.id);
       if (
         !previous?.release ||
         previous.release.identity.tag !== mod.tag ||
         previous.release.identity.sha256 !== mod.sha256
       )
-        selectedMods = [...selectedMods, mod];
+        marketplaceDraft.selectedMods = [...marketplaceDraft.selectedMods, mod];
     }
-    preview = null;
+    marketplaceDraft.preview = null;
   }
   function addMods(mods: KnownMod[]) {
     for (const mod of mods) {
-      selectedMods = [
-        ...selectedMods.filter((item) => item.id !== mod.id),
+      marketplaceDraft.selectedMods = [
+        ...marketplaceDraft.selectedMods.filter((item) => item.id !== mod.id),
         mod,
       ];
-      selectedLocal = selectedLocal.filter((id) => id !== mod.id);
-      remove = remove.filter((id) => id !== mod.id);
+      marketplaceDraft.selectedLocal = marketplaceDraft.selectedLocal.filter((id) => id !== mod.id);
+      marketplaceDraft.remove = marketplaceDraft.remove.filter((id) => id !== mod.id);
     }
-    preview = null;
+    marketplaceDraft.preview = null;
     catalogRevision++;
   }
   function removeSource(url: string) {
-    selectedMods = selectedMods.filter((mod) => mod.source.url !== url);
-    preview = null;
+    marketplaceDraft.selectedMods = marketplaceDraft.selectedMods.filter((mod) => mod.source.url !== url);
+    marketplaceDraft.preview = null;
   }
   function keepVersion(id: string) {
-    selectedMods = selectedMods.filter((mod) => mod.id !== id);
-    remove = remove.filter((item) => item !== id);
-    preview = null;
+    marketplaceDraft.selectedMods = marketplaceDraft.selectedMods.filter((mod) => mod.id !== id);
+    marketplaceDraft.remove = marketplaceDraft.remove.filter((item) => item !== id);
+    marketplaceDraft.preview = null;
   }
   async function prepare() {
     busy = true;
     error = "";
-    preview = null;
+    marketplaceDraft.preview = null;
     try {
-      preview = await app.previewMarketplace(
-        selectedMods,
-        remove,
-        files,
-        snapshot,
-        selectedLocal,
+      marketplaceDraft.preview = await app.previewMarketplace(
+        marketplaceDraft.selectedMods,
+        marketplaceDraft.remove,
+        marketplaceDraft.files,
+        marketplaceDraft.snapshot,
+        marketplaceDraft.selectedLocal,
       );
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -156,14 +158,14 @@
     }
   }
   function apply(ram: boolean) {
-    if (!preview) return;
-    const selected = preview.prepared.plan.mods
+    if (!marketplaceDraft.preview) return;
+    const selected = marketplaceDraft.preview.prepared.plan.mods
       .filter((mod) => !mod.manifest.id.startsWith("core."))
       .map((mod) => mod.manifest.id);
     void app.install(selected, {
       ram,
-      marketplace: preview,
-      downgrade: !!preview.downgrade,
+      marketplace: marketplaceDraft.preview,
+      downgrade: !!marketplaceDraft.preview.downgrade,
     });
   }
 </script>
@@ -226,18 +228,19 @@
         {selected}
         {installed}
         {locals}
-        {selectedLocal}
+        selectedLocal={marketplaceDraft.selectedLocal}
         onselectLocal={toggleLocal}
-        removed={remove}
+        removed={marketplaceDraft.remove}
         onselectInstalled={(id, isSelected) => {
-          remove = isSelected
-            ? [...new Set([...remove, id])]
-            : remove.filter((item) => item !== id);
-          selectedMods = selectedMods.filter((item) => item.id !== id);
-          selectedLocal = selectedLocal.filter((item) => item !== id);
-          preview = null;
+          marketplaceDraft.remove = isSelected
+            ? [...new Set([...marketplaceDraft.remove, id])]
+            : marketplaceDraft.remove.filter((item) => item !== id);
+          marketplaceDraft.selectedMods = marketplaceDraft.selectedMods.filter((item) => item.id !== id);
+          marketplaceDraft.selectedLocal = marketplaceDraft.selectedLocal.filter((item) => item !== id);
+          marketplaceDraft.preview = null;
         }}
         revision={catalogRevision}
+        draft={marketplaceDraft.catalog}
       />
     {/if}
   </section>
@@ -265,26 +268,27 @@
       <label class="source-input">
         Mod ZIP files
         <input
+          bind:this={fileInput}
           type="file"
           accept=".zip,application/zip"
           multiple
           disabled={busy || adding}
           onchange={(e) => {
-            files = Array.from(e.currentTarget.files ?? []);
-            preview = null;
+            marketplaceDraft.files = Array.from(e.currentTarget.files ?? []);
+            marketplaceDraft.preview = null;
           }}
         />
       </label>
     </section>{/if}
 
-  {#if !preview}
+  {#if !marketplaceDraft.preview}
     <section class="card options" aria-labelledby="review-heading">
       <div class="heading">
         <span class="eyebrow">Next step</span>
         <h2 id="review-heading">Review changes</h2>
         <p class="small muted">Check the exact plan before anything is installed.</p>
       </div>
-      {#if selectedLocal.length}<p class="small muted">
+      {#if marketplaceDraft.selectedLocal.length}<p class="small muted">
           Local checkouts can only be tried until restart.
         </p>{/if}
       <div class="row">
@@ -302,6 +306,7 @@
         {#if app.status?.installed}<button
             class="ghost"
             onclick={() => {
+              marketplaceDraft.reset();
               app.screen = "overview";
               void goto(resolve("/app"));
             }}
@@ -328,6 +333,7 @@
         />{/if}
     </section>
   {:else}
+    {@const preview = marketplaceDraft.preview}
     <section class="card options" aria-label="Prepared plan">
       {#if preview.downgrade}
         <p class="note warn" role="alert">
@@ -337,7 +343,7 @@
       {/if}
       <ModReview
         prepared={preview.prepared}
-        localIds={selectedLocal}
+        localIds={marketplaceDraft.selectedLocal}
         trustedIds={preview.trustedIds}
         currentVersion={preview.snapshot?.version ?? null}
         downgrade={!!preview.downgrade}
@@ -372,7 +378,7 @@
         <button
           class="ghost"
           onclick={() => {
-            preview = null;
+            marketplaceDraft.preview = null;
           }}
           disabled={busy || !!app.busy}
         >

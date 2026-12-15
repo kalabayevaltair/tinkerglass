@@ -18,6 +18,7 @@ test("losing a control link cannot fall back to another pair of goggles' ADB set
         if (specifier === "./site.ts") return moduleUrl('export const SOURCE = "official", BUNDLE_PATH = "", BUNDLE_SHA256 = null, PREVIEW_PR = undefined;');
         if (specifier === "./update.svelte.ts") return moduleUrl('export const BUSY_LOCK = "test";');
         if (specifier === "./connection.svelte.ts") return moduleUrl("export const connection = {};");
+        if (specifier === "./marketplace-draft.svelte.ts") return moduleUrl("export const marketplaceDraft = { preview: null, reset() {} };");
         if (specifier === "#core/link.ts") return moduleUrl(`export * from ${JSON.stringify(linkUrl.href)};
           export const connectControl = (usb) => usb.fixtureLink;`);
       }

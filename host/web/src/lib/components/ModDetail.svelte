@@ -1,7 +1,13 @@
+<script module lang="ts">
+  type BackTarget = { href: string; label: string };
+  // kept across /mod/… route changes (version dropdown or tag redirect) so "Back" still points where the user came from
+  let returnTo = $state<BackTarget | null>(null);
+</script>
+
 <script lang="ts">
   import { untrack } from "svelte";
   import { resolve } from "$app/paths";
-  import { goto } from "$app/navigation";
+  import { afterNavigate, goto } from "$app/navigation";
   import AuthorLinks from "./AuthorLinks.svelte";
   import { device } from "#core/contract.ts";
   import { app, localMods } from "#web/app.svelte.ts";
@@ -20,6 +26,29 @@
   let error = $state("");
   let retry = $state(0);
   const installed = $derived(target.kind === "installed");
+  const back = $derived<BackTarget>(
+    returnTo ?? (installed
+      ? { href: resolve("/app"), label: "Back to app" }
+      : { href: resolve("/mods"), label: "All mods" }),
+  );
+
+  afterNavigate((nav) => {
+    const from = nav.from?.route.id;
+    if (!from) {
+      returnTo = null;
+    } else if (from.startsWith("/mod/")) {
+      return;
+    } else if (from === "/app/install") {
+      returnTo = { href: resolve("/app/install"), label: "Back to installer" };
+    } else if (from === "/app") {
+      returnTo = {
+        href: resolve("/app"),
+        label: app.screen === "install" || app.screen === "marketplace" ? "Back to installer" : "Back to app",
+      };
+    } else {
+      returnTo = null;
+    }
+  });
   const manifest = $derived(detail?.manifest);
   const licenseUrl = $derived(
     manifest?.license ? spdxLicenseUrl(manifest.license) : null,
@@ -82,8 +111,8 @@
 
 <section class="wrap stack page">
   <div>
-    <a href={installed ? resolve("/app") : resolve("/mods")}>
-      ← {installed ? "Back to app" : "All mods"}
+    <a href={back.href}>
+      ← {back.label}
     </a>
   </div>
   {#if loading}

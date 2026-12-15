@@ -1,6 +1,7 @@
 <script lang="ts">
   import { afterNavigate } from "$app/navigation";
   import { app } from "#web/app.svelte.ts";
+  import { marketplaceDraft } from "#web/marketplace-draft.svelte.ts";
   import ErrorNote from "#web/components/ErrorNote.svelte";
   import Connect from "#web/components/Connect.svelte";
   import FirmwareDialog from "#web/components/FirmwareDialog.svelte";
@@ -28,6 +29,7 @@
   afterNavigate((nav) => {
     if (!demo && nav.to?.route.id === "/app" && app.status?.installed &&
         (app.screen === "install" || app.screen === "marketplace")) {
+      marketplaceDraft.reset();
       app.screen = "overview";
     }
   });

@@ -30,6 +30,7 @@ import { stayedEnforcing } from "#core/selinux.ts";
 import { isRunning } from "#core/session.ts";
 import { enableAdb, UsbClaimError } from "#core/usb.ts";
 import { connection } from "./connection.svelte.ts";
+import { marketplaceDraft } from "./marketplace-draft.svelte.ts";
 import { timeline, type Timeline } from "./progress.ts";
 import { BUNDLE_PATH, BUNDLE_SHA256, PREVIEW_PR, SOURCE } from "./site.ts";
 import { BUSY_LOCK } from "./update.svelte.ts";
@@ -817,6 +818,8 @@ class App {
           const rate = (u.done - u.firstDone) / Math.max(0.001, (Date.now() - u.firstAt) / 1000);
           if (rate > 0) store("tg.rate", String(Math.round(rate)));
         }
+        if (res.ok) marketplaceDraft.reset();
+        else marketplaceDraft.preview = null;
         if (!res.ok)
           this.error = this.finalCheck && res.suspect !== undefined
             ? `The mods started, but stopped before their final check${res.suspect ? ` (most likely ${res.suspect})` : ""}.${res.rolledBack ? " The previous version is back." : ""}${res.rollbackError ? ` ${res.rollbackError}.` : ""}`
@@ -867,6 +870,7 @@ class App {
   endTry = () => this.guard("Ending the try", () => this.withAdb(async (dev) => {
     const r = await tgd(dev, "leave-ram");
     if (!r.ok) throw new Error(r.error);
+    marketplaceDraft.reset();
     this.status = await new AdbGoggles(dev).status();
   }));
 
@@ -1007,6 +1011,7 @@ class App {
 
   remove = (purge: boolean) => this.guard("Uninstalling", () => this.withAdb(async (dev) => {
     await uninstall(dev, purge, this.log);
+    marketplaceDraft.reset();
     this.status = await new AdbGoggles(dev).status();
     this.screen = "install";
   }));
@@ -1046,6 +1051,7 @@ class App {
     connection.connected = false;
     connection.enforcing = null;
     this.setFw(null);
+    marketplaceDraft.reset();
     this.screen = "start";
   };
 }

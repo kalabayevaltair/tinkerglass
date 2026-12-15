@@ -3,11 +3,11 @@
   import { resolve } from "$app/paths";
   import { app } from "#web/app.svelte.ts";
   import { device } from "#core/contract.ts";
-  import type { Manifest, ModMaturity } from "#core/mod/manifest.ts";
+  import type { Manifest } from "#core/mod/manifest.ts";
   import type { InstalledMod } from "#core/mod/installed.ts";
+  import { CatalogDraft } from "#web/marketplace-draft.svelte.ts";
   import {
     listKnownMods,
-    type CatalogMod,
     type KnownMod,
   } from "#web/mod-proxy.ts";
   import {
@@ -25,7 +25,7 @@
     type ListedMod,
   } from "#web/mod-catalog.ts";
   import AvailableMod from "./AvailableMod.svelte";
-  import { TRUST_POLICY, type TrustRole } from "#core/mod/trust.ts";
+  import { TRUST_POLICY } from "#core/mod/trust.ts";
   import ErrorNote from "./ErrorNote.svelte";
   import MultiSelect from "./MultiSelect.svelte";
   import Icon from "./Icon.svelte";
@@ -47,6 +47,7 @@
     removed = [],
     onselectInstalled,
     recommended = [],
+    draft = new CatalogDraft(),
   }: {
     onselect?: (mod: KnownMod, selected: boolean) => void;
     onversion?: (mod: KnownMod) => void;
@@ -63,30 +64,19 @@
     removed?: string[];
     onselectInstalled?: (id: string, selected: boolean) => void;
     recommended?: string[];
+    draft?: CatalogDraft;
   } = $props();
-  let mods = $state<CatalogMod[]>([]);
   const firmwareVersion = $derived(app.fw?.version ?? "");
   const sdk = $derived(app.bundle?.meta.sdk ?? device.sdk);
-  let variants = $state<Record<string, string>>({});
   let loading = $state(true);
-  // the list stays as it is while a reload runs, and stays hidden until the first load is done
-  let loaded = $state(false);
   let error = $state("");
-  let query = $state("");
-  // each filter is the set of checked values; none checked means no restriction
-  let origin = $state<("local" | "remote" | "installed" | "updates")[]>([]);
-  let status = $state<ModMaturity[]>([]);
-  let trust = $state<TrustRole[]>([]);
-  let sort = $state<"name" | "stars" | "downloads" | "attestations" | "author">(
-    "name",
-  );
   let loadRevision = 0;
   const permitted = $derived(
-    mods.filter((mod) => app.allowUntrusted || mod.trusted),
+    draft.mods.filter((mod) => app.allowUntrusted || mod.trusted),
   );
   const choices = $derived(
     catalogChoices(
-      mods,
+      draft.mods,
       installed,
       app.allowUntrusted,
       device.platform,
@@ -122,7 +112,7 @@
     else onselectLocal?.(id);
   }
   function chooseVersion(mod: KnownMod) {
-    variants = { ...variants, [modSelectionKey(mod)]: modVariantKey(mod) };
+    draft.variants = { ...draft.variants, [modSelectionKey(mod)]: modVariantKey(mod) };
     if (localActive(mod.id)) onselect?.(mod, false);
     else onversion?.(mod);
   }
@@ -138,7 +128,7 @@
     ),
   );
   const available = $derived.by<ListedMod[]>(() => {
-    if (!loaded) return [];
+    if (!draft.loaded) return [];
     const localMods = locals.filter(
       (mod) =>
         !!mod.manifest &&
@@ -153,7 +143,7 @@
     const remote =
       !error
         ? catalogReleases(choices, {
-            ...variants,
+            ...draft.variants,
             ...installedVariants,
             ...selectedVariants,
           })
@@ -233,12 +223,12 @@
     );
   }
   const stateFiltered = $derived.by(() => {
-    if (!origin.length) return available;
-    const sources = origin.filter((value) => value === "local" || value === "remote");
+    if (!draft.origin.length) return available;
+    const sources = draft.origin.filter((value) => value === "local" || value === "remote");
     const bySource = sources.length
       ? new Set(filterMods(available, "", sources, "all", "name"))
       : new Set<ListedMod>();
-    const states = origin.filter(
+    const states = draft.origin.filter(
       (value) => value === "installed" || value === "updates",
     );
     return available.filter(
@@ -247,16 +237,15 @@
     );
   });
   const visible = $derived(
-    filterMods(stateFiltered, query, "all", status, sort, "all", trust),
+    filterMods(stateFiltered, draft.query, "all", draft.status, draft.sort, "all", draft.trust),
   );
   const filtered = $derived(
-    !!query.trim() ||
-      origin.length > 0 ||
-      status.length > 0 ||
-      trust.length > 0,
+    !!draft.query.trim() ||
+      draft.origin.length > 0 ||
+      draft.status.length > 0 ||
+      draft.trust.length > 0,
   );
   // a legacy or locally-installed mod (without Developer mode) starts out migrating to its marketplace release
-  const preselected = new Set<string>();
   $effect(() => {
     if (!onselect || loading || error) return;
     for (const item of available) {
@@ -264,25 +253,24 @@
         item.kind !== "remote" ||
         item.mod.yanked !== undefined ||
         (!legacyIds.has(item.mod.id) && !localUntrustedIds.has(item.mod.id)) ||
-        preselected.has(item.mod.id)
+        draft.preselected.has(item.mod.id)
       )
         continue;
-      preselected.add(item.mod.id);
+      draft.preselected.add(item.mod.id);
       untrack(() => onselect(item.mod, false));
     }
   });
   // recommended: repository URLs; their mods start out selected (once, so unselecting one sticks)
-  const recommendedDone = new Set<string>();
   $effect(() => {
     if (!onselect || loading || error || !recommended.length) return;
     for (const item of available) {
       if (
         item.kind !== "remote" ||
         !recommended.includes(item.mod.source.url) ||
-        recommendedDone.has(modSelectionKey(item.mod))
+        draft.recommendedDone.has(modSelectionKey(item.mod))
       )
         continue;
-      recommendedDone.add(modSelectionKey(item.mod));
+      draft.recommendedDone.add(modSelectionKey(item.mod));
       if (item.mod.yanked === undefined && !untrack(() => itemSelected(item)))
         untrack(() => onselect(item.mod, false));
     }
@@ -356,10 +344,10 @@
   }
   const selectedCount = $derived(available.filter(itemSelected).length);
   function resetFilters() {
-    query = "";
-    origin = [];
-    status = [];
-    trust = [];
+    draft.query = "";
+    draft.origin = [];
+    draft.status = [];
+    draft.trust = [];
   }
 
   async function load() {
@@ -368,14 +356,14 @@
     error = "";
     try {
       const result = await listKnownMods();
-      if (current === loadRevision) mods = result;
+      if (current === loadRevision) draft.mods = result;
     } catch (e) {
       if (current === loadRevision)
         error = e instanceof Error ? e.message : String(e);
     } finally {
       if (current === loadRevision) {
         loading = false;
-        loaded = true;
+        draft.loaded = true;
       }
     }
   }
@@ -399,14 +387,14 @@
     Search mods
     <input
       type="search"
-      bind:value={query}
+      bind:value={draft.query}
       placeholder="Name, author, description…"
     />
   </label>
   <MultiSelect
     label="Source"
     placeholder="All sources"
-    bind:selected={origin}
+    bind:selected={draft.origin}
     options={[
       { value: "local", label: "Local" },
       { value: "remote", label: "Remote" },
@@ -417,7 +405,7 @@
   <MultiSelect
     label="Stability"
     placeholder="All mods"
-    bind:selected={status}
+    bind:selected={draft.status}
     options={[
       { value: "stable", label: "Stable" },
       { value: "alpha", label: "Alpha" },
@@ -428,7 +416,7 @@
   <MultiSelect
     label="Trust"
     placeholder="Any"
-    bind:selected={trust}
+    bind:selected={draft.trust}
     options={[
       { value: "provenance", label: "Built by GitHub Actions" },
       { value: "org", label: "Built by tinkerglass" },
@@ -437,7 +425,7 @@
   />
   <label>
     Sort by
-    <select bind:value={sort}>
+    <select bind:value={draft.sort}>
       <option value="name">Name</option><option value="stars">
         Stars
       </option><option value="downloads">Downloads</option><option
@@ -454,7 +442,7 @@
     text={error}
     onretry={load}
   />
-{:else if loaded && !available.length}<p class="empty small muted" role="status">
+{:else if draft.loaded && !available.length}<p class="empty small muted" role="status">
     No mods available.
   </p>
 {/if}
