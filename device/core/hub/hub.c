@@ -41,6 +41,7 @@
 #define MAX_CLIENTS TG_LIMIT_HUB_CLIENTS_MAX
 #define HELLO_TIMEOUT_MS 2000
 #define SNDBUF 16384                 /* per client: about 15 queued samples, then drops */
+#define PENDING_MAX 4                /* reply + revocation events queued when socket is full */
 
 static const hub_provider *const g_providers[] = { &hub_imu, &hub_usb };
 #define NPROV ((int)(sizeof g_providers / sizeof g_providers[0]))
@@ -49,13 +50,14 @@ typedef struct client {
     int fd;                          /* -1 = free slot */
     pid_t pid;
     int ready;                       /* HELLO accepted */
-    int closing;                     /* close once the pending reply is out */
+    int closing;                     /* close once pending replies/events are out */
     char name[32];
     uint32_t subs;                   /* bit (1 << topic) */
     int64_t since;
     uint32_t sent, dropped;
-    tg_hub_msg pending;              /* a reply that didn't fit into its socket yet */
-    size_t pending_len;
+    tg_hub_msg pending[PENDING_MAX]; /* replies/events that didn't fit into the socket yet */
+    size_t pending_len[PENDING_MAX];
+    int pending_n;
 } client;
 
 static client g_cl[MAX_CLIENTS];
@@ -92,18 +94,28 @@ static int send_msg(client *c, const tg_hub_msg *m, size_t len) {
     return -1;
 }
 
-/* A reply is never lost: if the socket is full it waits in the client's one pending slot (the
- * hub reads no more requests from that client until it is out, and samples to it are dropped,
- * so the reply goes first). */
+/* Replies and revocation events are never lost: if the socket is full (or an earlier control
+ * message is already queued), the message waits in the client's pending FIFO (the hub reads no
+ * more requests from that client until it drains, and samples to it are dropped meanwhile, so
+ * replies and revocation events always go out in order). */
 static void reply(client *c, int type, int topic, int status, uint32_t seq, const void *payload, size_t plen) {
     tg_hub_msg m;
     memset(&m, 0, sizeof m);
     fill_hdr(&m.hdr, type, topic, status, seq);
     if (plen) memcpy(&m.u, payload, plen);
     size_t len = sizeof(tg_hub_hdr) + plen;
-    if (send_msg(c, &m, len) == 0) {
-        c->pending = m;
-        c->pending_len = len;
+    if (c->pending_n == 0) {
+        int r = send_msg(c, &m, len);
+        if (r > 0) return;
+        if (r < 0) { c->closing = 1; return; }
+    }
+    if (c->pending_n < PENDING_MAX) {
+        c->pending[c->pending_n] = m;
+        c->pending_len[c->pending_n] = len;
+        c->pending_n++;
+    } else {
+        c->pending[PENDING_MAX - 1] = m;
+        c->pending_len[PENDING_MAX - 1] = len;
     }
 }
 
@@ -116,7 +128,7 @@ void hub_publish(int topic, const void *payload, size_t len) {
     for (int i = 0; i < MAX_CLIENTS; i++) {
         client *c = &g_cl[i];
         if (c->fd < 0 || !(c->subs & bit)) continue;
-        int r = c->pending_len ? 0 : send_msg(c, &m, sizeof(tg_hub_hdr) + len);
+        int r = c->pending_n ? 0 : send_msg(c, &m, sizeof(tg_hub_hdr) + len);
         if (r > 0) c->sent++;
         else c->dropped++;           /* gone (r < 0): poll reports the hang-up next */
     }
@@ -127,7 +139,7 @@ void hub_event(int topic, int status) {
     tg_hub_msg m;
     fill_hdr(&m.hdr, TG_HUB_EVENT, topic, status, 0);
     for (int i = 0; i < MAX_CLIENTS; i++)
-        if (g_cl[i].fd >= 0 && (g_cl[i].subs & (1u << topic)) && !g_cl[i].pending_len)
+        if (g_cl[i].fd >= 0 && (g_cl[i].subs & (1u << topic)) && !g_cl[i].pending_n)
             send_msg(&g_cl[i], &m, sizeof(tg_hub_hdr));
 }
 
@@ -137,7 +149,7 @@ void hub_drop_topic(int topic, int status) {
     for (int i = 0; i < MAX_CLIENTS; i++) {
         client *c = &g_cl[i];
         if (c->fd < 0 || !(c->subs & bit)) continue;
-        if (!c->pending_len) reply(c, TG_HUB_EVENT, topic, status, 0, NULL, 0);
+        reply(c, TG_HUB_EVENT, topic, status, 0, NULL, 0);
         c->subs &= ~bit;
         if (g_nsubs[topic] > 0) g_nsubs[topic]--;
     }
@@ -265,9 +277,22 @@ static void handle_request(client *c) {
 }
 
 static void flush_pending(client *c) {
-    int r = send_msg(c, &c->pending, c->pending_len);
-    if (r > 0) c->pending_len = 0;
-    else if (r < 0) c->pending_len = 0, c->closing = 1;
+    while (c->pending_n > 0) {
+        int r = send_msg(c, &c->pending[0], c->pending_len[0]);
+        if (r > 0) {
+            c->pending_n--;
+            if (c->pending_n > 0) {
+                memmove(&c->pending[0], &c->pending[1], (size_t)c->pending_n * sizeof c->pending[0]);
+                memmove(&c->pending_len[0], &c->pending_len[1], (size_t)c->pending_n * sizeof c->pending_len[0]);
+            }
+        } else if (r == 0) {
+            return;
+        } else {
+            c->pending_n = 0;
+            c->closing = 1;
+            return;
+        }
+    }
 }
 
 static void accept_clients(int ls) {
@@ -366,7 +391,7 @@ static int run_hub(void) {
             cix[i] = -1;
             if (g_cl[i].fd < 0) continue;
             cix[i] = n;
-            pfd[n++] = (struct pollfd){ g_cl[i].fd, g_cl[i].pending_len ? POLLOUT : POLLIN, 0 };
+            pfd[n++] = (struct pollfd){ g_cl[i].fd, g_cl[i].pending_n ? POLLOUT : POLLIN, 0 };
         }
         for (int i = 0; i < NPROV; i++) {
             int fd = g_providers[i]->fd();
@@ -391,7 +416,7 @@ static int run_hub(void) {
         for (int i = 0; i < MAX_CLIENTS; i++) {
             client *c = &g_cl[i];
             if (c->fd < 0) continue;
-            if (c->closing && !c->pending_len) drop_client(c, "closed by the hub");
+            if (c->closing && !c->pending_n) drop_client(c, "closed by the hub");
             else if (!c->ready && now - c->since > HELLO_TIMEOUT_MS) drop_client(c, "no hello");
         }
         for (int i = 0; i < NPROV; i++) g_providers[i]->tick(now);

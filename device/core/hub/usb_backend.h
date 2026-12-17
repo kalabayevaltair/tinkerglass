@@ -38,20 +38,15 @@ typedef struct usb_hw_state {
 /* Snapshot current USB OTG / gadget / bus-3 state using safe sysfs/dev reads only. 0 ok, -1 err. */
 int usb_hw_probe(usb_hw_state *out);
 
-/* 1 if run/video.lock is currently held by pcdisplay or screencast (non-blocking flock probe). */
-int usb_hw_video_busy(void);
-
 /* Write one verified action (USB_OTG_ACTION_IDLE/PERIPHERAL/HOST) to otg_state. 0 ok, -1 err. */
 int usb_hw_write_otg_action(int action);
 
 /* 1 if /sys/kernel/config/usb_gadget/g1/UDC is bound (non-empty). */
 int usb_hw_udc_bound(void);
 
-/* Read current sys.usb.config into out (NUL-terminated). 0 ok, -1 if unavailable. */
-int usb_hw_get_config(char *out, size_t n);
-
-/* Emergency fallback ONLY when g1/UDC is empty after returning to peripheral: rebind gadget
- * via sys.usb.config (safe from core.hub because hub runs under tgd, outside adbd's cgroup). */
-int usb_hw_rebind_gadget(const char *cfg);
+/* Emergency fallback ONLY when g1/UDC is empty after returning to peripheral: bind the already
+ * configured g1 gadget directly to the external UDC (f9100000.usb). Never writes sys.usb.config
+ * so it neither stops adbd (fatal inside adbd's cgroup) nor overrides tgd's USB mode guards. */
+int usb_hw_bind_udc(void);
 
 #endif /* USB_BACKEND_H */

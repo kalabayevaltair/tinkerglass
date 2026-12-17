@@ -315,6 +315,21 @@ describe("commit", () => {
     assert.ok(vendorRo(r));
   });
 
+  test("rollback / revert accepts a previous version built for an earlier SDK", () => {
+    const r = makeRoot();
+    const a = tgd(r, "commit", stage(r, { version: "0.1.0" })).dir;
+    const b = tgd(r, "commit", stage(r, { version: "0.2.0" })).dir;
+    // Simulate previous version having been installed under an older SDK (e.g. 1.4.0 -> 1.5.0 upgrade)
+    const oldIdxPath = join(r.dir, "vendor/tinkerglass", String(a), "index");
+    const patched = readFileSync(oldIdxPath, "utf8").replace(/^sdk .*$/m, "sdk 1.4.0");
+    assert.notEqual(patched, readFileSync(oldIdxPath, "utf8"));
+    writeFileSync(oldIdxPath, patched);
+    const rb = tgd(r, "revert", String(b), installId(r), String(a));
+    assert.deepEqual(rb, { ok: true, swapped: true, current: a });
+    assert.equal(readlinkSync(join(r.dir, "vendor/tinkerglass/current")), a);
+    assert.ok(vendorRo(r));
+  });
+
   test("a revert publishes the target's boot rc, or removes it and disarms when the target has none", () => {
     const r = makeRoot();
     const rc = join(r.dir, "vendor/tinkerglass/boot.rc");

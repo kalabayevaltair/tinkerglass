@@ -450,14 +450,16 @@ describe("hub: USB host provider", () => {
     vid.p.kill("SIGKILL");
     await exited(vid.p);
 
-    // 3. Exclusive second subscriber while first holds lease
+    // 3. Exclusive second subscriber while first holds lease, AND video.lock held by hub until restore completes
     const holder = client(r, "bf1", "usb-hold");
     await until(() => /usb role=3 /.test(holder.out()), 3000, "bf1 holds host");
+    assert.match(await run(r, "pcdisplay", "try-lock-video"), /busy\n/, "hub holds video.lock during USB host lease");
     out = await run(r, "bf2", "usb-try");
     assert.match(out, /usb_acquire -10 resource busy/);
     holder.p.kill("SIGKILL");
     await exited(holder.p);
     await until(() => usbRole(r) === "peripheral" && !usbMarker(r), 3000, "restored after holder died");
+    assert.match(await run(r, "pcdisplay", "try-lock-video"), /locked\n/, "video.lock released after restore completes");
     await stopHub(h);
   });
 
@@ -515,10 +517,10 @@ describe("hub: USB host provider", () => {
     assert.equal(usbRole(r), "host");
     assert.ok(usbMarker(r));
 
-    // Next hub start sees stale marker, restores peripheral, and rebinds empty UDC
+    // Next hub start sees stale marker, restores peripheral, and directly binds empty g1/UDC
     const h2 = await startHub(r);
     await until(() => usbRole(r) === "peripheral" && !usbMarker(r), 3000, "next hub restored peripheral");
-    assert.ok(usbLog(r).some((l) => l.startsWith("rebind ")), "empty UDC triggered emergency rebind fallback");
+    assert.ok(usbLog(r).includes("bind-udc f9100000.usb"), "empty UDC triggered direct UDC bind fallback");
     assert.match(log(r), /an earlier hub may have left USB in host mode/);
     await stopHub(h2);
 
@@ -527,6 +529,74 @@ describe("hub: USB host provider", () => {
     p = spawnSync(HUB, ["--usb-restore", "-f"], { env: r.env, encoding: "utf8" });
     assert.equal(p.status, 0);
     assert.equal(usbRole(r), "peripheral");
+  });
+
+  test("failed UDC bind keeps marker, holds video.lock, refuses leases in retry state, and recovers once UDC binds", async () => {
+    const r = makeRoot({ TG_TEST_USB_SWITCH_MS: "250", TG_TEST_USB_RETRY_MS: "100" });
+    setUsb(r, { otg_state_str: "peripheral", android0_state: "DISCONNECTED", vbus_state: "1", udc: "f9100000.usb" });
+    const h = await startHub(r);
+    const holder = client(r, "bfconfig", "usb-hold");
+    await until(() => usbRole(r) === "host" && usbMarker(r), 3000, "host active");
+
+    // Simulate UDC staying empty and direct UDC bind failing on peripheral restore
+    setUsb(r, { udc: "", fail: "udc" });
+    holder.p.kill("SIGKILL");
+    await exited(holder.p);
+    await until(() => usbRole(r) === "peripheral" && usbLog(r).includes("bind-udc f9100000.usb"), 3000, "attempted direct UDC bind");
+    await until(() => /peripheral restore incomplete/.test(log(r)), 3000, "entered USB_ST_RESTORE_RETRY");
+
+    assert.ok(usbMarker(r), "recovery marker kept while UDC remains unbound");
+    assert.match(await run(r, "pcdisplay", "try-lock-video"), /busy\n/, "video.lock kept while UDC restore is incomplete");
+    assert.match(await run(r, "bf2", "usb-try"), /usb_acquire -10 resource busy/, "new leases refused during retry state");
+
+    // Clear UDC fault -> retry binds UDC, clears marker, and releases video.lock
+    rmSync(join(r.dir, "usb/fail"), { force: true });
+    await until(() => !usbMarker(r) && read(r, "usb/udc").trim() === "f9100000.usb", 3000, "retry bound UDC and cleared marker");
+    assert.match(await run(r, "pcdisplay", "try-lock-video"), /locked\n/, "video.lock released after UDC bind succeeded");
+    await stopHub(h);
+
+    // Offline --usb-restore also fails (exit 1) and retains marker if UDC stays empty
+    writeFileSync(join(r.dir, "data/tinkerglass/run/hub/usb_host"), "client=bf pid=1\n");
+    setUsb(r, { otg_state_str: "host", udc: "", fail: "udc" });
+    const p = spawnSync(HUB, ["--usb-restore"], { env: r.env, encoding: "utf8" });
+    assert.equal(p.status, 1, "CLI restore fails when UDC stays unbound");
+    assert.ok(usbMarker(r), "CLI restore keeps marker when UDC stays unbound");
+  });
+
+  test("failed restore write stays in retry state (never clears g_forced via DRP adoption) and recovers", async () => {
+    const r = makeRoot({ TG_TEST_USB_SWITCH_MS: "250", TG_TEST_USB_RETRY_MS: "100" });
+    setUsb(r, { otg_state_str: "peripheral", android0_state: "DISCONNECTED", vbus_state: "1", udc: "f9100000.usb" });
+    const h = await startHub(r);
+    const holder = client(r, "bfconfig", "usb-hold");
+    await until(() => usbRole(r) === "host" && usbMarker(r), 3000, "host active");
+
+    // Inject OTG write error before releasing so restore fails immediately while role is still "host"
+    setUsb(r, { fail: "write" });
+    holder.p.kill("SIGKILL");
+    await exited(holder.p);
+    await until(() => /peripheral restore incomplete \(write idle failed\)/.test(log(r)), 3000, "entered retry on write fail");
+    assert.equal(usbRole(r), "host");
+    assert.ok(usbMarker(r));
+    // Must refuse new lease with E_BUSY (must NOT enter IDLE and adopt "host" as DRP!)
+    assert.match(await run(r, "bf2", "usb-try"), /usb_acquire -10 resource busy/);
+
+    // Once OTG writes work again, retry restores peripheral and removes marker
+    rmSync(join(r.dir, "usb/fail"), { force: true });
+    await until(() => usbRole(r) === "peripheral" && !usbMarker(r), 3000, "retry restored peripheral");
+    await stopHub(h);
+  });
+
+  test("backpressured client with pending reply still receives USB revocation TG_HUB_EVENT in order", async () => {
+    const r = makeRoot({ TG_TEST_USB_LEASE_MS: "500" });
+    setUsb(r, { otg_state_str: "peripheral", android0_state: "DISCONNECTED", vbus_state: "1", udc: "f9100000.usb" });
+    const h = await startHub(r);
+    const out = await run(r, "bf", "usb-backpressure");
+    assert.match(out, /usb_acquire 0\n/);
+    assert.match(out, /queued_reply topic=5 status=-3\n/);
+    assert.match(out, /queued_event topic=2 status=-8\n/);
+    assert.ok(out.indexOf("queued_reply") < out.indexOf("queued_event"), "FIFO order: reply before revocation event");
+    await until(() => usbRole(r) === "peripheral" && !usbMarker(r), 3000, "peripheral restored after revocation");
+    await stopHub(h);
   });
 
   test("hardware write error and switch timeout fail safely without leaking marker", async () => {

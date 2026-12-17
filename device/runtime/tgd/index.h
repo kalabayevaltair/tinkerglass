@@ -52,8 +52,10 @@ typedef struct {
     char rc[TG_LIMIT_MAX_PATH + 1];   /* empty: no boot start */
 } idx_t;
 
-/* Parse; returns 0 or -1 with a message in err. */
+/* Parse; returns 0 or -1 with a message in err. idx_load() requires an exact runtime SDK match;
+ * idx_load_any_sdk() accepts any valid SDK version (used by rollback to inspect a prior version). */
 int idx_load(idx_t *x, const char *path, char *err, int errlen);
+int idx_load_any_sdk(idx_t *x, const char *path, char *err, int errlen);
 void idx_free(idx_t *x);
 const idx_file *idx_find(const idx_t *x, const char *relpath);
 /* The SELinux context for a label key, or NULL */

@@ -6,15 +6,16 @@
  *   $TG_ROOT/usb/otg_state_str   "peripheral" (default) | "idle" | "host"
  *   $TG_ROOT/usb/vbus_state      "1" (default) | "0"
  *   $TG_ROOT/usb/android0_state  "DISCONNECTED" (default) | "CONFIGURED"
- *   $TG_ROOT/usb/udc             "f9100000.usb" (default) | "" (tests fallback rebind)
+ *   $TG_ROOT/usb/udc             "f9100000.usb" (default) | "" (tests fallback UDC bind)
  *   $TG_ROOT/usb/device          optional "<vid>:<pid> [tty]" e.g. "0483:5740 ttyACM0"
- *   $TG_ROOT/usb/config          optional sys.usb.config (default TG_USB_CONFIG_MODE)
+ *   $TG_ROOT/usb/fail            optional dynamic override of $TG_TEST_USB_FAIL
  *   $TG_ROOT/usb.log             one line per hardware action ("action 0", "action 2", "action 1",
- *                                "rebind <cfg>")
+ *                                "bind-udc f9100000.usb")
  *
- * $TG_TEST_USB_FAIL:
+ * $TG_TEST_USB_FAIL (or $TG_ROOT/usb/fail):
  *   write       usb_hw_write_otg_action() fails with EIO
  *   no-settle   writes succeed and are logged, but otg_state_str stays unchanged (switch timeout)
+ *   udc         usb_hw_bind_udc() fails with EIO and leaves udc empty
  */
 #ifdef TG_HOST
 #ifndef _GNU_SOURCE
@@ -25,7 +26,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
 #include <unistd.h>
 
 #include "tgc.h"
@@ -36,15 +36,21 @@ static void trim_nl(char *s) {
     while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ')) s[--n] = 0;
 }
 
-static int fail_mode(const char *m) {
-    const char *v = getenv("TG_TEST_USB_FAIL");
-    return v && !strcmp(v, m);
-}
-
 static void usb_path(char *out, size_t n, const char *name) {
     char dir[TGC_PATH_MAX];
     tgc_path(dir, sizeof dir, "/usb");
     snprintf(out, n, "%s/%s", dir, name);
+}
+
+static int fail_mode(const char *m) {
+    char p[TGC_PATH_MAX], b[64];
+    usb_path(p, sizeof p, "fail");
+    if (tgc_read(p, b, sizeof b) > 0) {
+        trim_nl(b);
+        return !strcmp(b, m);
+    }
+    const char *v = getenv("TG_TEST_USB_FAIL");
+    return v && !strcmp(v, m);
 }
 
 static void usb_log_line(const char *line) {
@@ -109,17 +115,6 @@ int usb_hw_probe(usb_hw_state *out) {
     return 0;
 }
 
-int usb_hw_video_busy(void) {
-    char p[TGC_PATH_MAX];
-    tgc_join(p, sizeof p, TG_PATH_RUN, TG_FILE_VIDEO_LOCK);
-    int fd = open(p, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
-    int busy = flock(fd, LOCK_SH | LOCK_NB) < 0 && (errno == EWOULDBLOCK || errno == EAGAIN);
-    if (!busy) flock(fd, LOCK_UN);
-    close(fd);
-    return busy;
-}
-
 int usb_hw_write_otg_action(int action) {
     if (action != USB_OTG_ACTION_IDLE && action != USB_OTG_ACTION_PERIPHERAL && action != USB_OTG_ACTION_HOST) {
         errno = EINVAL;
@@ -154,26 +149,16 @@ int usb_hw_udc_bound(void) {
     return b[0] != 0;
 }
 
-int usb_hw_get_config(char *out, size_t n) {
-    char p[TGC_PATH_MAX], b[96];
-    usb_path(p, sizeof p, "config");
-    if (tgc_read(p, b, sizeof b) > 0) {
-        trim_nl(b);
-        if (b[0]) { snprintf(out, n, "%s", b); return 0; }
-    }
-    snprintf(out, n, "%s", TG_USB_CONFIG_MODE);
-    return 0;
-}
-
-int usb_hw_rebind_gadget(const char *cfg) {
-    const char *target = (cfg && *cfg && strcmp(cfg, "none")) ? cfg : TG_USB_CONFIG_MODE;
-    char dir[TGC_PATH_MAX], p[TGC_PATH_MAX], line[128];
+int usb_hw_bind_udc(void) {
+    char dir[TGC_PATH_MAX], p[TGC_PATH_MAX];
     tgc_path(dir, sizeof dir, "/usb");
     tgc_mkdirs(dir, 0755);
-    snprintf(line, sizeof line, "rebind %s\n", target);
-    usb_log_line(line);
+    usb_log_line("bind-udc f9100000.usb\n");
+    if (fail_mode("udc")) {
+        errno = EIO;
+        return -1;
+    }
     usb_path(p, sizeof p, "udc");
-    tgc_write_str(p, "f9100000.usb\n");
-    return 0;
+    return tgc_write_str(p, "f9100000.usb\n");
 }
 #endif /* TG_HOST */

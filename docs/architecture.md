@@ -617,16 +617,19 @@ validated on hardware):
 - **USB-C host/OTG (`TG_HUB_TOPIC_USB_HOST`).** Exclusive provider (`device/core/hub/usb.c`,
   `usb_sysfs.c`, `usb_fake.c`) for the external port `f9100000.usb` only (never touches internal
   `f9000000.usb`, which hosts the Sparrow2 O4 radio on buses 1–2). Before granting a lease it
-  refuses a second holder, an active `run/video.lock` (`pcdisplay`/`screencast`), or an attached
-  PC (`android0/state == CONFIGURED`) with `TG_HUB_E_BUSY`. When a compliant USB-C device (5.1 kΩ
-  `Rd`, e.g. a Betaflight FC) already triggered hardware DRP host mode via the M7 MCU (`e3tm7`)
-  and `dji_sys`, the hub adopts it without bouncing `otg_state`. Otherwise it persists
-  `run/hub/usb_host` first and transitions through `idle` (`0 → 2`), publishing `tg_hub_usb`
-  samples (role, VBUS, external bus-3/4 VID:PID and `/dev/ttyACM*`). The lease requires periodic
-  `TG_HUB_KEEPALIVE` (`limits.hub_usb_lease_ms`); client exit, client `SIGKILL`, watchdog expiry,
-  hub exit/crash or `tgd` session end (`cores_finish()` → `tinkerglass_hub --usb-restore`) all
-  restore peripheral mode (`0 → 1`, with `sys.usb.config` rebind only as an emergency fallback if
-  `g1/UDC` is empty). Never reads `/sys/kernel/debug/f9100000.usb/` (see `docs/safety.md`, I13).
+  acquires `run/video.lock` (`LOCK_EX | LOCK_NB`, held through the lease and peripheral restore so
+  `pcdisplay`/`screencast` cannot race with role switches) and refuses a second holder, an active
+  `run/video.lock`, an incomplete restore retry, or an attached PC (`android0/state == CONFIGURED`)
+  with `TG_HUB_E_BUSY`. When a compliant USB-C device (5.1 kΩ `Rd`, e.g. a Betaflight FC) already
+  triggered hardware DRP host mode via the M7 MCU (`e3tm7`) and `dji_sys`, the hub adopts it
+  without bouncing `otg_state`. Otherwise it persists `run/hub/usb_host` first and transitions
+  through `idle` (`0 → 2`), publishing `tg_hub_usb` samples (role, VBUS, external bus-3/4 VID:PID
+  and `/dev/ttyACM*`). The lease requires periodic `TG_HUB_KEEPALIVE` (`limits.hub_usb_lease_ms`);
+  client exit, client `SIGKILL`, watchdog expiry, hub exit/crash or `tgd` session end
+  (`cores_finish()` → `tinkerglass_hub --usb-restore`) all restore peripheral mode (`0 → 1`, with
+  direct `g1/UDC` binding — never `sys.usb.config=none` — only if `g1/UDC` is empty). The marker
+  and `run/video.lock` stay held and restore retries with backoff until both `peripheral` and a
+  bound `g1/UDC` are confirmed. Never reads `/sys/kernel/debug/f9100000.usb/` (see `docs/safety.md`, I13).
 
 ### Backgrounds
 

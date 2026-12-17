@@ -620,7 +620,9 @@ int cmd_rollback(const char *from, const char *id, const char *to) {
     if (lstat(path, &st) < 0 || !S_ISDIR(st.st_mode)) return tgd_fail("rollback target is not a directory");
     snprintf(path, sizeof path, "%s/%s/%s", root, other, TG_FILE_INDEX);
     idx_t x;
-    if (lstat(path, &st) < 0 || !S_ISREG(st.st_mode) || idx_load(&x, path, why, sizeof why) < 0)
+    /* A rollback target may belong to an earlier SDK version than this tgd; once current swaps
+     * back, that version's own tgd runs it. */
+    if (lstat(path, &st) < 0 || !S_ISREG(st.st_mode) || idx_load_any_sdk(&x, path, why, sizeof why) < 0)
         return tgd_fail("invalid index for rollback target %s", other);
     idx_dirname(&x, indexed, sizeof indexed);
     if (x.rc[0]) snprintf(rcsrc, sizeof rcsrc, "%s/%s/%s", root, other, x.rc);

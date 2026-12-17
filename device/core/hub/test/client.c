@@ -12,6 +12,8 @@
  *   client NAME usb-hold       acquire USB_HOST, print samples/events until killed (no keepalive)
  *   client NAME usb-keep MS N  acquire USB_HOST, send N keepalives every MS ms, then release
  *   client NAME lock-video     hold flock(LOCK_EX) on $TG_RUN_ROOT/video.lock until killed
+ *   client NAME try-lock-video try flock(LOCK_EX|LOCK_NB) on $TG_RUN_ROOT/video.lock once
+ *   client NAME usb-backpressure fill socket with IMU samples + queued reply, then let USB expire
  *
  * Prints one line per result ("ok …", "samples …", "status …") on stdout.
  */
@@ -188,6 +190,55 @@ int main(int argc, char **argv) {
         if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) < 0) { printf("lock failed\n"); return 2; }
         printf("locked\n");
         for (;;) pause();
+    }
+    if (!strcmp(mode, "try-lock-video")) {
+        const char *root = getenv("TG_RUN_ROOT");
+        char p[256];
+        snprintf(p, sizeof p, "%s/%s", root && *root ? root : TG_PATH_RUN, TG_FILE_VIDEO_LOCK);
+        int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (fd < 0) { printf("open failed\n"); return 2; }
+        if (flock(fd, LOCK_EX | LOCK_NB) < 0) { printf("busy\n"); close(fd); return 1; }
+        printf("locked\n");
+        close(fd);
+        return 0;
+    }
+    if (!strcmp(mode, "usb-backpressure")) {
+        int fd = open_or_die(name);
+        if (tg_hub_subscribe(fd, TG_HUB_TOPIC_IMU) != TG_HUB_OK) { printf("imu sub failed\n"); return 1; }
+        int st = tg_hub_usb_acquire(fd);
+        printf("usb_acquire %d\n", st);
+        if (st != TG_HUB_OK) { tg_hub_close(fd); return 1; }
+        /* Let 100 Hz IMU samples fill the hub->client socket buffer (16 KiB). */
+        usleep(350 * 1000);
+        /* Send a request whose reply will hit EAGAIN and occupy pending[0]. */
+        tg_hub_msg req;
+        memset(&req, 0, sizeof req);
+        req.hdr.magic = TG_HUB_MAGIC;
+        req.hdr.version = TG_HUB_VERSION;
+        req.hdr.type = TG_HUB_SUB;
+        req.hdr.topic = 5;
+        req.hdr.seq = 42;
+        if (send(fd, &req, sizeof(tg_hub_hdr), MSG_NOSIGNAL) != (ssize_t)sizeof(tg_hub_hdr)) {
+            printf("send failed\n");
+            return 1;
+        }
+        /* Wait past the short USB lease watchdog so hub_drop_topic() queues TG_HUB_EVENT behind it. */
+        usleep(500 * 1000);
+        tg_hub_msg m;
+        int got_reply = 0, got_event = 0;
+        for (int i = 0; i < 2000 && !(got_reply && got_event); i++) {
+            int r = tg_hub_recv(fd, &m, 500);
+            if (r <= 0) break;
+            if (m.hdr.type == TG_HUB_REPLY && m.hdr.seq == 42) {
+                printf("queued_reply topic=%u status=%d\n", m.hdr.topic, m.hdr.status);
+                got_reply = 1;
+            } else if (m.hdr.type == TG_HUB_EVENT && m.hdr.topic == TG_HUB_TOPIC_USB_HOST) {
+                printf("queued_event topic=%u status=%d\n", m.hdr.topic, m.hdr.status);
+                got_event = 1;
+            }
+        }
+        tg_hub_close(fd);
+        return (got_reply && got_event) ? 0 : 1;
     }
     return 2;
 }

@@ -42,15 +42,21 @@ static long env_ms(const char *name, long dflt) {
     long x = atol(v);
     return x > 0 ? x : dflt;
 }
-#define USB_LEASE_MS()   env_ms("TG_TEST_USB_LEASE_MS", TG_LIMIT_HUB_USB_LEASE_MS)
-#define USB_SWITCH_MS()  env_ms("TG_TEST_USB_SWITCH_MS", TG_LIMIT_HUB_USB_SWITCH_MS)
-#define IDLE_SETTLE_MS   20
-#define PUBLISH_PERIOD_MS 100
+#define USB_LEASE_MS()       env_ms("TG_TEST_USB_LEASE_MS", TG_LIMIT_HUB_USB_LEASE_MS)
+#define USB_SWITCH_MS()      env_ms("TG_TEST_USB_SWITCH_MS", TG_LIMIT_HUB_USB_SWITCH_MS)
+#define RESTORE_RETRY_MIN_MS() env_ms("TG_TEST_USB_RETRY_MS", 100)
+#define RESTORE_RETRY_MAX_MS 1000
+#define IDLE_SETTLE_MS       20
+#define UDC_BIND_MS          250
+#define PUBLISH_PERIOD_MS    100
 #else
-#define USB_LEASE_MS()   ((long)TG_LIMIT_HUB_USB_LEASE_MS)
-#define USB_SWITCH_MS()  ((long)TG_LIMIT_HUB_USB_SWITCH_MS)
-#define IDLE_SETTLE_MS   200
-#define PUBLISH_PERIOD_MS 500
+#define USB_LEASE_MS()       ((long)TG_LIMIT_HUB_USB_LEASE_MS)
+#define USB_SWITCH_MS()      ((long)TG_LIMIT_HUB_USB_SWITCH_MS)
+#define RESTORE_RETRY_MIN_MS() 1000L
+#define RESTORE_RETRY_MAX_MS 10000L
+#define IDLE_SETTLE_MS       200
+#define UDC_BIND_MS          1500
+#define PUBLISH_PERIOD_MS    500
 #endif
 
 enum usb_sm {
@@ -59,41 +65,63 @@ enum usb_sm {
     USB_ST_TO_HOST_WAIT,      /* wrote 2 (host), waiting for otg_state_str == host */
     USB_ST_ACTIVE,            /* lease active (forced or hardware DRP host) */
     USB_ST_RESTORE_IDLE,      /* wrote 0 (idle), waiting IDLE_SETTLE_MS before writing 1 (peripheral) */
-    USB_ST_RESTORE_WAIT,      /* wrote 1 (peripheral), waiting for otg_state_str == peripheral */
+    USB_ST_RESTORE_WAIT,      /* wrote 1 (peripheral), waiting for peripheral + bound UDC */
+    USB_ST_RESTORE_RETRY,     /* restore failed/timed out; holding marker & video.lock until retry succeeds */
 };
 
 static enum usb_sm g_st = USB_ST_IDLE;
 static int g_forced;                  /* 1 = hub switched otg_state and owes peripheral restore */
-static int64_t g_step_at;             /* monotonic ms for next idle->target write */
-static int64_t g_switch_deadline;     /* monotonic ms deadline for role transition */
+static int g_udc_bind_tried;          /* 1 = direct UDC bind already attempted in current restore cycle */
+static int g_video_lock_fd = -1;      /* flock(LOCK_EX) on run/video.lock held for lease + restore */
+static int64_t g_step_at;             /* monotonic ms for next idle->target write or retry */
+static int64_t g_switch_deadline;     /* monotonic ms deadline for role/UDC transition */
 static int64_t g_lease_deadline;      /* monotonic ms watchdog deadline for keepalive */
 static int64_t g_last_pub;            /* monotonic ms of last published tg_hub_usb sample */
-static char g_saved_cfg[96];          /* sys.usb.config saved before forcing host */
+static long g_restore_backoff_ms;     /* current backoff for USB_ST_RESTORE_RETRY */
 static tg_hub_usb g_last_sample;
 static int g_have_last_sample;
 
 static void marker_path(char *p, size_t n) { tgc_join(p, n, TG_PATH_RUN, TG_FILE_HUB_USB_HOST); }
 
-static void read_marker_cfg(const char *path, char *out, size_t n) {
-    char b[256];
-    out[0] = 0;
-    if (tgc_read(path, b, sizeof b) <= 0) return;
-    const char *c = strstr(b, "config=");
-    if (!c) return;
-    c += 7;
-    size_t k = 0;
-    while (c[k] && c[k] != '\n' && c[k] != ' ' && k + 1 < n) {
-        out[k] = c[k];
-        k++;
+/* Acquire and hold run/video.lock (LOCK_EX | LOCK_NB) for the entire lease + restore lifecycle so
+ * pcdisplay/screencast (device/lib/usbvideo) cannot race with role switching. 0 ok, -1 err (EBUSY
+ * if held by another process). */
+static int video_lock_acquire(void) {
+    if (g_video_lock_fd >= 0) return 0;
+    char p[TGC_PATH_MAX];
+    tgc_join(p, sizeof p, TG_PATH_RUN, TG_FILE_VIDEO_LOCK);
+    int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return -1;
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        int e = (errno == EWOULDBLOCK || errno == EAGAIN) ? EBUSY : errno;
+        close(fd);
+        errno = e;
+        return -1;
     }
-    out[k] = 0;
+    (void)!ftruncate(fd, 0);
+    g_video_lock_fd = fd;
+    return 0;
+}
+
+static void video_lock_release(void) {
+    if (g_video_lock_fd < 0) return;
+    close(g_video_lock_fd);
+    g_video_lock_fd = -1;
+}
+
+static void finish_to_idle(void) {
+    g_forced = 0;
+    g_udc_bind_tried = 0;
+    g_restore_backoff_ms = RESTORE_RETRY_MIN_MS();
+    g_have_last_sample = 0;
+    g_st = USB_ST_IDLE;
+    video_lock_release();
 }
 
 static int write_marker(const char *who, pid_t pid) {
-    char p[TGC_PATH_MAX], body[256];
+    char p[TGC_PATH_MAX], body[128];
     marker_path(p, sizeof p);
-    snprintf(body, sizeof body, "client=%s pid=%d config=%s\n",
-             who ? who : "unknown", (int)pid, g_saved_cfg[0] ? g_saved_cfg : TG_USB_CONFIG_MODE);
+    snprintf(body, sizeof body, "client=%s pid=%d\n", who ? who : "unknown", (int)pid);
     if (tgc_write_str(p, body) < 0) {
         tgc_log('E', "hub.usb", "cannot write recovery marker %s: %s", p, strerror(errno));
         return -1;
@@ -111,7 +139,8 @@ static void remove_marker(void) {
 static void fill_sample(tg_hub_usb *s, const usb_hw_state *hw, int64_t now) {
     memset(s, 0, sizeof *s);
     if (g_st == USB_ST_TO_HOST_IDLE || g_st == USB_ST_TO_HOST_WAIT) s->role = TG_HUB_USB_SWITCHING;
-    else if (g_st == USB_ST_RESTORE_IDLE || g_st == USB_ST_RESTORE_WAIT) s->role = TG_HUB_USB_RESTORING;
+    else if (g_st == USB_ST_RESTORE_IDLE || g_st == USB_ST_RESTORE_WAIT || g_st == USB_ST_RESTORE_RETRY)
+        s->role = TG_HUB_USB_RESTORING;
     else s->role = hw ? hw->role : TG_HUB_USB_UNKNOWN;
 
     if (g_forced) s->flags |= TG_HUB_USB_F_FORCED;
@@ -145,21 +174,50 @@ static void publish_state(const usb_hw_state *hw, int64_t now, int force) {
     hub_publish(TG_HUB_TOPIC_USB_HOST, &s, sizeof s);
 }
 
+/* Complete restoration only when both peripheral role AND g1/UDC binding are confirmed.
+ * Returns 1 if restoration is complete, 0 if UDC is still unbound. */
+static int complete_if_udc_ready(void) {
+    if (!usb_hw_udc_bound()) {
+        if (!g_udc_bind_tried) {
+            g_udc_bind_tried = 1;
+            if (usb_hw_bind_udc() < 0)
+                tgc_log('E', "hub.usb", "direct UDC bind failed: %s", strerror(errno));
+        }
+        if (!usb_hw_udc_bound()) return 0;
+    }
+    remove_marker();
+    finish_to_idle();
+    tgc_log('I', "hub.usb", "USB peripheral mode restored");
+    return 1;
+}
+
+static void enter_restore_retry(int64_t now, const char *why) {
+    long delay = g_restore_backoff_ms > 0 ? g_restore_backoff_ms : RESTORE_RETRY_MIN_MS();
+    tgc_log('E', "hub.usb", "peripheral restore incomplete (%s); marker kept, retrying in %ld ms", why, delay);
+    g_st = USB_ST_RESTORE_RETRY;
+    g_udc_bind_tried = 0;
+    g_step_at = now + delay;
+    g_restore_backoff_ms = delay * 2 > RESTORE_RETRY_MAX_MS ? RESTORE_RETRY_MAX_MS : delay * 2;
+}
+
 /* Begin non-blocking peripheral restoration: 0 (idle) -> wait IDLE_SETTLE_MS -> 1 (peripheral). */
 static void begin_restore(int64_t now, const char *why) {
     tgc_log('I', "hub.usb", "restoring USB peripheral mode (%s)", why);
+    g_udc_bind_tried = 0;
     usb_hw_state hw;
     int probed = usb_hw_probe(&hw) == 0;
     if (probed && hw.role == TG_HUB_USB_PERIPHERAL) {
-        if (!usb_hw_udc_bound()) usb_hw_rebind_gadget(g_saved_cfg);
-        remove_marker();
-        g_forced = 0;
-        g_st = USB_ST_IDLE;
+        if (complete_if_udc_ready()) return;
+        g_st = USB_ST_RESTORE_WAIT;
+        g_switch_deadline = now + USB_SWITCH_MS();
         return;
     }
     if (!probed || hw.role != TG_HUB_USB_IDLE) {
-        if (usb_hw_write_otg_action(USB_OTG_ACTION_IDLE) < 0)
+        if (usb_hw_write_otg_action(USB_OTG_ACTION_IDLE) < 0) {
             tgc_log('E', "hub.usb", "failed to write idle action during restore: %s", strerror(errno));
+            enter_restore_retry(now, "write idle failed");
+            return;
+        }
     }
     g_st = USB_ST_RESTORE_IDLE;
     g_step_at = now + IDLE_SETTLE_MS;
@@ -167,7 +225,7 @@ static void begin_restore(int64_t now, const char *why) {
 }
 
 /* Synchronous bounded restore (for shutdown() and `--usb-restore`). 0 ok, -1 err. */
-static int restore_sync(const char *cfg, const char *why) {
+static int restore_sync(const char *why) {
     tgc_log('I', "hub.usb", "synchronous USB peripheral restore (%s)", why);
     usb_hw_state hw;
     int probed = usb_hw_probe(&hw) == 0;
@@ -195,12 +253,17 @@ static int restore_sync(const char *cfg, const char *why) {
         }
     }
     if (!usb_hw_udc_bound()) {
-        if (usb_hw_rebind_gadget(cfg) < 0)
-            tgc_log('E', "hub.usb", "restore: gadget rebind fallback failed");
+        if (usb_hw_bind_udc() < 0)
+            tgc_log('E', "hub.usb", "restore: direct UDC bind failed: %s", strerror(errno));
+        int64_t udc_end = tgc_mono_ms() + UDC_BIND_MS;
+        while (!usb_hw_udc_bound() && tgc_mono_ms() < udc_end) tgc_sleep_ms(50);
+        if (!usb_hw_udc_bound()) {
+            tgc_log('E', "hub.usb", "restore: gadget UDC remained unbound; keeping recovery marker");
+            return -1;
+        }
     }
     remove_marker();
-    g_forced = 0;
-    g_st = USB_ST_IDLE;
+    finish_to_idle();
     return 0;
 }
 
@@ -208,34 +271,42 @@ static int restore_sync(const char *cfg, const char *why) {
 
 int usb_restore_cli(int force) {
     char p[TGC_PATH_MAX], pid[16] = "?";
-    tgc_join(p, sizeof p, TG_PATH_RUN, TG_FILE_HUB_LOCK);
-    int lk = force ? -1 : open(p, O_RDONLY | O_CLOEXEC);
-    if (lk >= 0) {
-        int busy = flock(lk, LOCK_SH | LOCK_NB) < 0 && errno == EWOULDBLOCK;
-        if (busy) {
-            ssize_t n = read(lk, pid, sizeof pid - 1);
-            pid[n > 0 ? n : 0] = 0;
-            pid[strcspn(pid, "\n")] = 0;
+    int lk = -1;
+    if (!force) {
+        tgc_join(p, sizeof p, TG_PATH_RUN, TG_FILE_HUB_LOCK);
+        lk = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (lk < 0) {
+            fprintf(stderr, "[tinkerglass] hub: cannot open %s: %s\n", p, strerror(errno));
+            return 1;
         }
-        close(lk);
-        if (busy) {
-            fprintf(stderr, "[tinkerglass] hub: USB belongs to the running hub (pid %s), "
-                            "which restores it itself; not touched (-f restores anyway)\n", pid);
-            return 0;
+        if (flock(lk, LOCK_EX | LOCK_NB) < 0) {
+            if (errno == EWOULDBLOCK || errno == EAGAIN) {
+                ssize_t n = pread(lk, pid, sizeof pid - 1, 0);
+                pid[n > 0 ? n : 0] = 0;
+                pid[strcspn(pid, "\n")] = 0;
+                close(lk);
+                fprintf(stderr, "[tinkerglass] hub: USB belongs to the running hub (pid %s), "
+                                "which restores it itself; not touched (-f restores anyway)\n", pid);
+                return 0;
+            }
+            fprintf(stderr, "[tinkerglass] hub: cannot lock %s: %s\n", p, strerror(errno));
+            close(lk);
+            return 1;
         }
     }
+    /* Keep hub.lock held (LOCK_EX) across restore_sync() so a hub cannot start mid-switch. */
     marker_path(p, sizeof p);
     int has_marker = tgc_exists(p);
-    char cfg[96] = "";
-    if (has_marker) read_marker_cfg(p, cfg, sizeof cfg);
     if (!has_marker && !force) {
         usb_hw_state hw;
         if (usb_hw_probe(&hw) == 0 && hw.role != TG_HUB_USB_HOST) {
             fprintf(stderr, "[tinkerglass] hub: USB is not in host mode (no marker); nothing to restore\n");
+            if (lk >= 0) close(lk);
             return 0;
         }
     }
-    int r = restore_sync(cfg, force ? "cli --usb-restore -f" : "cli --usb-restore");
+    int r = restore_sync(force ? "cli --usb-restore -f" : "cli --usb-restore");
+    if (lk >= 0) close(lk);
     fprintf(stderr, "[tinkerglass] hub: USB peripheral restore: %s\n", r == 0 ? "ok" : "failed");
     return r == 0 ? 0 : 1;
 }
@@ -243,11 +314,12 @@ int usb_restore_cli(int force) {
 /* ==== hub_provider callbacks ================================================ */
 
 static void usb_init(void) {
+    g_restore_backoff_ms = RESTORE_RETRY_MIN_MS();
     char p[TGC_PATH_MAX];
     marker_path(p, sizeof p);
     if (!tgc_exists(p)) return;
-    read_marker_cfg(p, g_saved_cfg, sizeof g_saved_cfg);
     g_forced = 1;
+    (void)video_lock_acquire();   /* best effort: keep pcdisplay/screencast out during recovery */
     tgc_log('W', "hub.usb", "an earlier hub may have left USB in host mode: restoring peripheral");
     begin_restore(tgc_mono_ms(), "stale usb_host marker at hub start");
 }
@@ -257,17 +329,23 @@ static int usb_start(const char *who, pid_t pid) {
         tgc_log('W', "hub.usb", "refused %s (pid %d): USB transition/restore in progress", who, (int)pid);
         return TG_HUB_E_BUSY;
     }
-    if (usb_hw_video_busy()) {
-        tgc_log('W', "hub.usb", "refused %s (pid %d): USB video interface is busy (video.lock held)", who, (int)pid);
-        return TG_HUB_E_BUSY;
+    if (video_lock_acquire() < 0) {
+        if (errno == EBUSY) {
+            tgc_log('W', "hub.usb", "refused %s (pid %d): USB video interface is busy (video.lock held)", who, (int)pid);
+            return TG_HUB_E_BUSY;
+        }
+        tgc_log('E', "hub.usb", "refused %s (pid %d): cannot lock video.lock: %s", who, (int)pid, strerror(errno));
+        return TG_HUB_E_FAILED;
     }
     usb_hw_state hw;
     if (usb_hw_probe(&hw) < 0) {
         tgc_log('E', "hub.usb", "refused %s (pid %d): cannot probe OTG sysfs: %s", who, (int)pid, strerror(errno));
+        video_lock_release();
         return TG_HUB_E_UNAVAILABLE;
     }
     if (hw.pc_configured) {
         tgc_log('W', "hub.usb", "refused %s (pid %d): PC USB host is connected (android0=CONFIGURED)", who, (int)pid);
+        video_lock_release();
         return TG_HUB_E_BUSY;
     }
 
@@ -285,17 +363,19 @@ static int usb_start(const char *who, pid_t pid) {
         return TG_HUB_OK;
     }
 
-    /* Software-forced host mode: save config, persist crash-recovery marker BEFORE touching OTG,
+    /* Software-forced host mode: persist crash-recovery marker BEFORE touching OTG,
      * then transition (peripheral ->) idle -> host. Fail closed if the marker cannot be persisted. */
-    usb_hw_get_config(g_saved_cfg, sizeof g_saved_cfg);
-    if (write_marker(who, pid) < 0) return TG_HUB_E_FAILED;
+    if (write_marker(who, pid) < 0) {
+        video_lock_release();
+        return TG_HUB_E_FAILED;
+    }
     g_forced = 1;
 
     if (hw.role == TG_HUB_USB_IDLE) {
         if (usb_hw_write_otg_action(USB_OTG_ACTION_HOST) < 0) {
             tgc_log('E', "hub.usb", "failed to write host action: %s", strerror(errno));
             remove_marker();
-            g_forced = 0;
+            finish_to_idle();
             return TG_HUB_E_FAILED;
         }
         g_st = USB_ST_TO_HOST_WAIT;
@@ -304,7 +384,7 @@ static int usb_start(const char *who, pid_t pid) {
         if (usb_hw_write_otg_action(USB_OTG_ACTION_IDLE) < 0) {
             tgc_log('E', "hub.usb", "failed to write idle action before host: %s", strerror(errno));
             remove_marker();
-            g_forced = 0;
+            finish_to_idle();
             return TG_HUB_E_FAILED;
         }
         g_st = USB_ST_TO_HOST_IDLE;
@@ -322,7 +402,7 @@ static void usb_stop(void) {
         begin_restore(tgc_mono_ms(), "lease released");
     } else if (g_st == USB_ST_ACTIVE) {
         tgc_log('I', "hub.usb", "DRP host lease released (leaving hardware DRP state to M7)");
-        g_st = USB_ST_IDLE;
+        finish_to_idle();
     }
 }
 
@@ -346,7 +426,7 @@ static void usb_tick(int64_t now) {
         hub_drop_topic(TG_HUB_TOPIC_USB_HOST, TG_HUB_E_TIMEOUT);
         g_have_last_sample = 0;
         if (g_forced) begin_restore(now, "lease watchdog expired");
-        else g_st = USB_ST_IDLE;
+        else finish_to_idle();
         return;
     }
 
@@ -388,12 +468,8 @@ static void usb_tick(int64_t now) {
         if (hw.pc_configured) {
             tgc_log('W', "hub.usb", "PC USB host attached while lease active: revoking lease");
             hub_drop_topic(TG_HUB_TOPIC_USB_HOST, TG_HUB_E_UNAVAILABLE);
-            g_have_last_sample = 0;
-            if (g_forced) {
-                remove_marker();
-                g_forced = 0;
-            }
-            g_st = USB_ST_IDLE;
+            if (g_forced) remove_marker();
+            finish_to_idle();
             return;
         }
         publish_state(&hw, now, !g_have_last_sample);
@@ -404,7 +480,7 @@ static void usb_tick(int64_t now) {
         if (now >= g_step_at) {
             if (usb_hw_write_otg_action(USB_OTG_ACTION_PERIPHERAL) < 0) {
                 tgc_log('E', "hub.usb", "failed to write peripheral action: %s", strerror(errno));
-                g_st = USB_ST_IDLE;   /* keep marker so --usb-restore / next start retries */
+                enter_restore_retry(now, "write peripheral failed");
                 return;
             }
             g_st = USB_ST_RESTORE_WAIT;
@@ -414,19 +490,17 @@ static void usb_tick(int64_t now) {
     case USB_ST_RESTORE_WAIT: {
         usb_hw_state hw;
         if (usb_hw_probe(&hw) == 0 && hw.role == TG_HUB_USB_PERIPHERAL) {
-            if (!usb_hw_udc_bound()) usb_hw_rebind_gadget(g_saved_cfg);
-            remove_marker();
-            g_forced = 0;
-            g_st = USB_ST_IDLE;
-            tgc_log('I', "hub.usb", "USB peripheral mode restored");
-            return;
+            if (complete_if_udc_ready()) return;
         }
         if (now >= g_switch_deadline) {
-            tgc_log('E', "hub.usb", "timed out restoring peripheral mode; marker kept for --usb-restore");
-            g_st = USB_ST_IDLE;
+            enter_restore_retry(now, "peripheral/UDC settle timeout");
         }
         break;
     }
+
+    case USB_ST_RESTORE_RETRY:
+        if (now >= g_step_at) begin_restore(now, "retry peripheral restore");
+        break;
 
     case USB_ST_IDLE:
         break;
@@ -436,11 +510,11 @@ static void usb_tick(int64_t now) {
 static void usb_shutdown(void) {
     char p[TGC_PATH_MAX];
     marker_path(p, sizeof p);
-    if (g_forced || g_st == USB_ST_RESTORE_IDLE || g_st == USB_ST_RESTORE_WAIT || tgc_exists(p)) {
-        if (!g_saved_cfg[0] && tgc_exists(p)) read_marker_cfg(p, g_saved_cfg, sizeof g_saved_cfg);
-        restore_sync(g_saved_cfg, "hub shutdown");
+    if (g_forced || g_st == USB_ST_RESTORE_IDLE || g_st == USB_ST_RESTORE_WAIT ||
+        g_st == USB_ST_RESTORE_RETRY || tgc_exists(p)) {
+        if (restore_sync("hub shutdown") < 0) video_lock_release();
     } else {
-        g_st = USB_ST_IDLE;
+        finish_to_idle();
     }
 }
 

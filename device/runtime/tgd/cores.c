@@ -143,7 +143,7 @@ static void core_finish(tgd_core *c) {
     if (tgc_exists(p)) {
         tgc_log('W', "tgd", "the hub left USB in host mode: restoring peripheral");
         pid_t s = spawn(c->path, c->argv0, "--usb-restore");
-        if (s >= 0 && reap_by(s, tgc_mono_ms() + TG_LIMIT_HUB_STOPPER_MS))
+        if (s >= 0 && reap_by(s, tgc_mono_ms() + TG_LIMIT_HUB_USB_SWITCH_MS + TG_LIMIT_HUB_STOPPER_MS))
             tgc_log('E', "tgd", "hub usb restore hung, killed");
     }
 }
