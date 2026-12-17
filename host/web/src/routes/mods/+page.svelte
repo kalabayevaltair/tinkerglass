@@ -9,7 +9,7 @@
     localMods.map(({ id, directory }) => ({
       id,
       directory,
-      manifest: app.bundle?.meta.mods.find((mod) => mod.manifest.id === id)
+      manifest: app.localBundle?.meta.mods.find((mod) => mod.manifest.id === id)
         ?.manifest,
     })),
   );

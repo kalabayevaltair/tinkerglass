@@ -72,7 +72,6 @@
   const sdk = $derived(app.bundle?.meta.sdk ?? device.sdk);
   let loading = $state(true);
   let error = $state("");
-  let loadRevision = 0;
   const permitted = $derived(
     draft.mods.filter((mod) => app.allowUntrusted || mod.trusted),
   );
@@ -232,7 +231,11 @@
           modVariantKey(updates[0])
         ? [{ kind: "remote", mod: updates[0] }]
         : [];
-    }),
+    }).filter(
+      (update, index, all) =>
+        update.kind !== "local" ||
+        all.findIndex((other) => other.kind === "local" && other.id === update.id) === index,
+    ),
   );
   function matchesState(
     item: ListedMod,
@@ -386,17 +389,17 @@
   }
 
   async function load() {
-    const current = ++loadRevision;
+    const current = ++draft.loadRevision;
     loading = true;
     error = "";
     try {
       const result = await listKnownMods();
-      if (current === loadRevision) draft.mods = result;
+      if (current === draft.loadRevision) draft.mods = result;
     } catch (e) {
-      if (current === loadRevision)
+      if (current === draft.loadRevision)
         error = e instanceof Error ? e.message : String(e);
     } finally {
-      if (current === loadRevision) {
+      if (current === draft.loadRevision) {
         loading = false;
         draft.loaded = true;
       }

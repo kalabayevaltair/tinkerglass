@@ -33,9 +33,9 @@
     localMods.map(({ id, directory }) => ({
       id,
       directory,
-      manifest: app.bundle?.meta.mods.find((mod) => mod.manifest.id === id)
+      manifest: app.localBundle?.meta.mods.find((mod) => mod.manifest.id === id)
         ?.manifest,
-      sha256: localCheckoutSha256(app.bundle, id),
+      sha256: localCheckoutSha256(app.localBundle, id),
     })),
   );
   const selected = $derived(marketplaceDraft.selectedMods.map(modSelectionKey));
@@ -85,7 +85,7 @@
     marketplaceDraft.selectedMods = next.requests;
     marketplaceDraft.remove = next.removed;
     marketplaceDraft.selectedLocal = marketplaceDraft.selectedLocal.filter((id) => id !== mod.id);
-    marketplaceDraft.preview = null;
+    marketplaceDraft.invalidate();
   }
   function toggleLocal(id: string) {
     const wasSelected = marketplaceDraft.selectedLocal.includes(id);
@@ -97,7 +97,7 @@
       wasSelected && installed.some((item) => item.id === id)
         ? [...new Set([...marketplaceDraft.remove, id])]
         : marketplaceDraft.remove.filter((item) => item !== id);
-    marketplaceDraft.preview = null;
+    marketplaceDraft.invalidate();
   }
   function selectVersion(mod: KnownMod) {
     const key = modSelectionKey(mod);
@@ -117,7 +117,7 @@
       )
         marketplaceDraft.selectedMods = [...marketplaceDraft.selectedMods, mod];
     }
-    marketplaceDraft.preview = null;
+    marketplaceDraft.invalidate();
   }
   function addMods(mods: KnownMod[]) {
     for (const mod of mods) {
@@ -128,33 +128,35 @@
       marketplaceDraft.selectedLocal = marketplaceDraft.selectedLocal.filter((id) => id !== mod.id);
       marketplaceDraft.remove = marketplaceDraft.remove.filter((id) => id !== mod.id);
     }
-    marketplaceDraft.preview = null;
+    marketplaceDraft.invalidate();
     catalogRevision++;
   }
   function removeSource(url: string) {
     marketplaceDraft.selectedMods = marketplaceDraft.selectedMods.filter((mod) => mod.source.url !== url);
-    marketplaceDraft.preview = null;
+    marketplaceDraft.invalidate();
   }
   function keepVersion(id: string) {
     marketplaceDraft.selectedMods = marketplaceDraft.selectedMods.filter((mod) => mod.id !== id);
     marketplaceDraft.selectedLocal = marketplaceDraft.selectedLocal.filter((item) => item !== id);
     marketplaceDraft.remove = marketplaceDraft.remove.filter((item) => item !== id);
-    marketplaceDraft.preview = null;
+    marketplaceDraft.invalidate();
   }
   async function prepare() {
+    marketplaceDraft.invalidate();
+    const token = marketplaceDraft.revision;
     busy = true;
     error = "";
-    marketplaceDraft.preview = null;
     try {
-      marketplaceDraft.preview = await app.previewMarketplace(
+      const preview = await app.previewMarketplace(
         marketplaceDraft.selectedMods,
         marketplaceDraft.remove,
         marketplaceDraft.files,
         marketplaceDraft.snapshot,
         marketplaceDraft.selectedLocal,
       );
+      if (token === marketplaceDraft.revision) marketplaceDraft.preview = preview;
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      if (token === marketplaceDraft.revision) error = e instanceof Error ? e.message : String(e);
     } finally {
       busy = false;
       catalogRevision++;
@@ -240,7 +242,7 @@
             : marketplaceDraft.remove.filter((item) => item !== id);
           marketplaceDraft.selectedMods = marketplaceDraft.selectedMods.filter((item) => item.id !== id);
           marketplaceDraft.selectedLocal = marketplaceDraft.selectedLocal.filter((item) => item !== id);
-          marketplaceDraft.preview = null;
+          marketplaceDraft.invalidate();
         }}
         revision={catalogRevision}
         draft={marketplaceDraft.catalog}
@@ -278,7 +280,7 @@
           disabled={busy || adding}
           onchange={(e) => {
             marketplaceDraft.files = Array.from(e.currentTarget.files ?? []);
-            marketplaceDraft.preview = null;
+            marketplaceDraft.invalidate();
           }}
         />
       </label>
@@ -378,7 +380,7 @@
         <button
           class="ghost"
           onclick={() => {
-            marketplaceDraft.preview = null;
+            marketplaceDraft.invalidate();
           }}
           disabled={busy || !!app.busy}
         >
