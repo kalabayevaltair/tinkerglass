@@ -2,24 +2,28 @@
  * tg_hub.h — client interface of the tinkerglass hub (core.hub), and a small client helper.
  *
  * The hub is one core process that tgd starts with every session. It owns hardware that has
- * room for one user and shares it with mods, its clients. Providers are compiled into the hub;
- * today there is one:
+ * room for one user and shares it with mods, its clients. Providers are compiled into the hub:
  *
- *   TG_HUB_TOPIC_IMU   head attitude from the goggles' MCU, 100 Hz, shared: the first
- *                      subscriber starts the MCU stream, the last one (or its death) stops it.
+ *   TG_HUB_TOPIC_IMU       head attitude from the goggles' MCU, 100 Hz, shared: the first
+ *                          subscriber starts the MCU stream, the last one (or its death) stops it.
+ *   TG_HUB_TOPIC_USB_HOST  exclusive lease of the external USB-C port (f9100000.usb) in host/OTG
+ *                          mode: refuses a second holder or conflicts (video.lock, active PC),
+ *                          observes hardware M7 DRP or switches idle → host, requires periodic
+ *                          keepalive, and restores peripheral/ADB on release, crash, timeout or exit.
  *
  * Transport: a Unix SOCK_SEQPACKET socket at $TG_RUN_ROOT/<TG_FILE_HUB_SOCKET> (on the goggles
  * /data/tinkerglass/run/hub/hub.sock). One packet is one message: a tg_hub_hdr, then the
  * payload of its type. Payload sizes are fixed per type and version, both sides refuse anything
  * else. Native byte order (both ends run on the goggles).
  *
- *   client → hub   TG_HUB_HELLO    tg_hub_hello    first message: client name and version
- *                  TG_HUB_SUB      (none)          header.topic: start receiving that topic
- *                  TG_HUB_UNSUB    (none)          header.topic: stop receiving it
- *   hub → client   TG_HUB_WELCOME  tg_hub_welcome  answer to HELLO (status TG_HUB_OK)
- *                  TG_HUB_REPLY    (none)          answer to everything else; status says how it went
- *                  TG_HUB_SAMPLE   per topic       IMU: tg_hub_imu
- *                  TG_HUB_EVENT    (none)          status: what happened to a topic you subscribed
+ *   client → hub   TG_HUB_HELLO     tg_hub_hello    first message: client name and version
+ *                  TG_HUB_SUB       (none)          header.topic: start receiving / acquire lease
+ *                  TG_HUB_UNSUB     (none)          header.topic: stop receiving / release lease
+ *                  TG_HUB_KEEPALIVE (none)          header.topic: refresh an active lease watchdog
+ *   hub → client   TG_HUB_WELCOME   tg_hub_welcome  answer to HELLO (status TG_HUB_OK)
+ *                  TG_HUB_REPLY     (none)          answer to everything else; status says how it went
+ *                  TG_HUB_SAMPLE    per topic       IMU: tg_hub_imu; USB_HOST: tg_hub_usb
+ *                  TG_HUB_EVENT     (none)          status: what happened to a topic you subscribed
  *
  * Requests carry a seq chosen by the client (never 0); the reply echoes it. A refusal the hub
  * sends before it read a request (TG_HUB_E_FULL) has seq 0. In samples, seq counts the topic's
@@ -76,6 +80,7 @@ enum tg_hub_type {
     TG_HUB_HELLO = 1,
     TG_HUB_SUB = 2,
     TG_HUB_UNSUB = 3,
+    TG_HUB_KEEPALIVE = 4,
     TG_HUB_WELCOME = 0x80,
     TG_HUB_REPLY = 0x81,
     TG_HUB_SAMPLE = 0x82,
@@ -84,6 +89,7 @@ enum tg_hub_type {
 
 enum tg_hub_topic {
     TG_HUB_TOPIC_IMU = 1,
+    TG_HUB_TOPIC_USB_HOST = 2,
     TG_HUB_TOPIC_MAX = 8,                   /* topics are < this (bits in tg_hub_welcome.topics) */
 };
 
@@ -99,8 +105,10 @@ enum tg_hub_topic {
 #define TG_HUB_E_FAILED (-6)       /* event: the provider failed; the hardware was stopped and the
                                       hub starts it again while you stay subscribed */
 #define TG_HUB_E_NOHUB (-7)        /* helper: no hub listening (no session, or not reachable) */
-#define TG_HUB_E_TIMEOUT (-8)      /* helper: no reply in time */
+#define TG_HUB_E_TIMEOUT (-8)      /* helper/event: no reply in time, or a lease watchdog expired */
 #define TG_HUB_E_IO (-9)           /* helper: socket error or connection closed (errno is kept) */
+#define TG_HUB_E_BUSY (-10)        /* exclusive topic or hardware in use (another lease, video.lock,
+                                      or active PC USB host) */
 
 typedef struct tg_hub_hdr {
     uint32_t magic;                         /* TG_HUB_MAGIC */
@@ -128,6 +136,30 @@ typedef struct tg_hub_imu {
     uint64_t t_us;                          /* when the hub received it, CLOCK_MONOTONIC µs */
 } tg_hub_imu;
 
+/* TG_HUB_TOPIC_USB_HOST: external USB-C port state published to the active lease holder. */
+enum tg_hub_usb_role {
+    TG_HUB_USB_UNKNOWN = 0,
+    TG_HUB_USB_IDLE = 1,
+    TG_HUB_USB_PERIPHERAL = 2,
+    TG_HUB_USB_HOST = 3,
+    TG_HUB_USB_SWITCHING = 4,
+    TG_HUB_USB_RESTORING = 5,
+};
+
+#define TG_HUB_USB_F_FORCED (1u << 0)       /* hub switched otg_state 0->2 (else hardware M7 DRP) */
+#define TG_HUB_USB_F_VBUS   (1u << 1)       /* vbus_state == 1 */
+#define TG_HUB_USB_F_DEVICE (1u << 2)       /* external USB device enumerated on bus 3/4 */
+#define TG_HUB_USB_F_ACM    (1u << 3)       /* /dev/ttyACM* device node present */
+
+typedef struct tg_hub_usb {
+    uint32_t role;                          /* enum tg_hub_usb_role */
+    uint32_t flags;                         /* TG_HUB_USB_F_* */
+    uint16_t vid;                           /* external device idVendor, or 0 */
+    uint16_t pid;                           /* external device idProduct, or 0 */
+    uint32_t lease_left_ms;                 /* ms left before lease watchdog expires */
+    char tty[16];                           /* e.g. "ttyACM0" (NUL-terminated), or "" */
+} tg_hub_usb;
+
 #define TG_HUB_PAYLOAD_MAX 48
 
 typedef struct tg_hub_msg {
@@ -136,6 +168,7 @@ typedef struct tg_hub_msg {
         tg_hub_hello hello;
         tg_hub_welcome welcome;
         tg_hub_imu imu;
+        tg_hub_usb usb;
         uint8_t raw[TG_HUB_PAYLOAD_MAX];
     } u;
 } tg_hub_msg;
@@ -147,6 +180,7 @@ _Static_assert(offsetof(tg_hub_hdr, version) == 4 && offsetof(tg_hub_hdr, type) 
 _Static_assert(sizeof(tg_hub_hello) == 32, "tg_hub_hello size");
 _Static_assert(sizeof(tg_hub_welcome) == 8, "tg_hub_welcome size");
 _Static_assert(sizeof(tg_hub_imu) == 32 && offsetof(tg_hub_imu, t_us) == 24, "tg_hub_imu layout");
+_Static_assert(sizeof(tg_hub_usb) == 32 && offsetof(tg_hub_usb, tty) == 16, "tg_hub_usb layout");
 _Static_assert(offsetof(tg_hub_msg, u) == 16 && sizeof(tg_hub_msg) == 64, "tg_hub_msg layout");
 #endif
 
@@ -155,8 +189,12 @@ static inline int tg_hub_payload_size(int type, int topic) {
     switch (type) {
     case TG_HUB_HELLO: return (int)sizeof(tg_hub_hello);
     case TG_HUB_WELCOME: return (int)sizeof(tg_hub_welcome);
-    case TG_HUB_SUB: case TG_HUB_UNSUB: case TG_HUB_REPLY: case TG_HUB_EVENT: return 0;
-    case TG_HUB_SAMPLE: return topic == TG_HUB_TOPIC_IMU ? (int)sizeof(tg_hub_imu) : -1;
+    case TG_HUB_SUB: case TG_HUB_UNSUB: case TG_HUB_KEEPALIVE:
+    case TG_HUB_REPLY: case TG_HUB_EVENT: return 0;
+    case TG_HUB_SAMPLE:
+        if (topic == TG_HUB_TOPIC_IMU) return (int)sizeof(tg_hub_imu);
+        if (topic == TG_HUB_TOPIC_USB_HOST) return (int)sizeof(tg_hub_usb);
+        return -1;
     default: return -1;
     }
 }
@@ -182,6 +220,7 @@ static inline const char *tg_hub_strerror(int status) {
     case TG_HUB_E_NOHUB: return "no hub running";
     case TG_HUB_E_TIMEOUT: return "no reply from the hub";
     case TG_HUB_E_IO: return "hub connection lost";
+    case TG_HUB_E_BUSY: return "resource busy";
     default: return "unknown hub status";
     }
 }
@@ -306,6 +345,12 @@ static inline int tg_hub_request(int fd, int type, int topic) {
 /* TG_HUB_OK, or TG_HUB_E_*. Subscribing twice is fine, so is unsubscribing what you don't have. */
 static inline int tg_hub_subscribe(int fd, int topic) { return tg_hub_request(fd, TG_HUB_SUB, topic); }
 static inline int tg_hub_unsubscribe(int fd, int topic) { return tg_hub_request(fd, TG_HUB_UNSUB, topic); }
+static inline int tg_hub_keepalive(int fd, int topic) { return tg_hub_request(fd, TG_HUB_KEEPALIVE, topic); }
+
+/* Exclusive external USB-C host lease helpers (TG_HUB_TOPIC_USB_HOST). */
+static inline int tg_hub_usb_acquire(int fd) { return tg_hub_subscribe(fd, TG_HUB_TOPIC_USB_HOST); }
+static inline int tg_hub_usb_keepalive(int fd) { return tg_hub_keepalive(fd, TG_HUB_TOPIC_USB_HOST); }
+static inline int tg_hub_usb_release(int fd) { return tg_hub_unsubscribe(fd, TG_HUB_TOPIC_USB_HOST); }
 
 /* Closing unsubscribes everything. */
 static inline void tg_hub_close(int fd) {

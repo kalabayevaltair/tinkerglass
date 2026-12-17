@@ -24,7 +24,7 @@ export function buildHostHub(repo: string, out: string): void {
   execFileSync("cc", [
     "-DTG_HOST", '-DTG_BUILD_VERSION="test"', "-O1", "-g", "-Wall", "-Wextra", "-Wno-unused-parameter",
     "-Wno-format-truncation", "-std=gnu11", "-I", join(repo, "device/sdk"), "-I", join(repo, "device/runtime/common"),
-    "-o", out, ...["hub", "imu", "mcu_fake"].map((f) => join(hub, `${f}.c`)), join(repo, "device/runtime/common/tgc.c"),
+    "-o", out, ...["hub", "imu", "mcu_fake", "usb", "usb_fake"].map((f) => join(hub, `${f}.c`)), join(repo, "device/runtime/common/tgc.c"),
     "-lm", "-lpthread",
   ], { stdio: "inherit" });
 }

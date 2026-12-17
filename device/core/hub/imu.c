@@ -327,7 +327,12 @@ static void imu_init(void) {
     if (tgc_exists(p)) run_stopper("an earlier helper may have left the MCU stream on");
 }
 
-static void imu_start(void) { g_wanted = 1; }
+static int imu_start(const char *who, pid_t pid) {
+    (void)who;
+    (void)pid;
+    g_wanted = 1;
+    return TG_HUB_OK;
+}
 
 static void imu_stop(void) {
     g_wanted = 0;

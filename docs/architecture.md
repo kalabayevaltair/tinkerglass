@@ -565,6 +565,7 @@ Some hardware has room for one user at a time:
 | Resource | Why it can't be shared directly | Model in the hub |
 |---|---|---|
 | Head IMU attitude | one on/off switch on the MCU; the stream goes to one bus address (`test:3`); a second user's "stop" breaks the first, a forgotten stop floods the system log | shared stream: the first subscriber starts it, the last one (or its death, when its socket closes) stops it; 100 Hz fan-out (**implemented**) |
+| External USB-C host/OTG (`f9100000.usb`) | one dual-role controller shared with gadget mode (ADB, WebUSB, `pcdisplay`, `screencast`); a dropped switch or hung client would leave USB stuck out of peripheral/ADB; reading `debugfs` while clock-gated in `idle` panics the SoC | exclusive lease (`TG_HUB_TOPIC_USB_HOST`, **implemented**): refuses second holder, active `video.lock` or connected PC (`android0/state == CONFIGURED`); adopts hardware M7 DRP host or switches `0 → 2`, requires periodic `TG_HUB_KEEPALIVE`, restores `0 → 1` on release, crash, watchdog expiry, hub restart or session end (`run/hub/usb_host` + `--usb-restore`) |
 | Screen (video plane + GUI hidden or shown over it) | one plane, one GUI lease | exclusive "foreground" grant; ends when the app exits or dies (not yet: `core.display`'s lease) |
 | Buttons | `EVIOCGRAB` is exclusive (and refused to `dji_services` under enforcing; sessions are permissive) | the foreground app reads them; core.display's key filter keeps them from the hidden UI; BACK ends the grant if the app doesn't (not yet) |
 
@@ -613,6 +614,19 @@ validated on hardware):
   `imu:2` (`mcu.h` has nothing else). `tinkerglass_hub -Z` by hand sends the stop unless a hub
   runs (that hub owns the stream; a stop from outside would break its clients); `-f` sends it
   anyway.
+- **USB-C host/OTG (`TG_HUB_TOPIC_USB_HOST`).** Exclusive provider (`device/core/hub/usb.c`,
+  `usb_sysfs.c`, `usb_fake.c`) for the external port `f9100000.usb` only (never touches internal
+  `f9000000.usb`, which hosts the Sparrow2 O4 radio on buses 1–2). Before granting a lease it
+  refuses a second holder, an active `run/video.lock` (`pcdisplay`/`screencast`), or an attached
+  PC (`android0/state == CONFIGURED`) with `TG_HUB_E_BUSY`. When a compliant USB-C device (5.1 kΩ
+  `Rd`, e.g. a Betaflight FC) already triggered hardware DRP host mode via the M7 MCU (`e3tm7`)
+  and `dji_sys`, the hub adopts it without bouncing `otg_state`. Otherwise it persists
+  `run/hub/usb_host` first and transitions through `idle` (`0 → 2`), publishing `tg_hub_usb`
+  samples (role, VBUS, external bus-3/4 VID:PID and `/dev/ttyACM*`). The lease requires periodic
+  `TG_HUB_KEEPALIVE` (`limits.hub_usb_lease_ms`); client exit, client `SIGKILL`, watchdog expiry,
+  hub exit/crash or `tgd` session end (`cores_finish()` → `tinkerglass_hub --usb-restore`) all
+  restore peripheral mode (`0 → 1`, with `sys.usb.config` rebind only as an emergency fallback if
+  `g1/UDC` is empty). Never reads `/sys/kernel/debug/f9100000.usb/` (see `docs/safety.md`, I13).
 
 ### Backgrounds
 

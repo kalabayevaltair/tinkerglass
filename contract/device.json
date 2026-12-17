@@ -2,7 +2,7 @@
   "$comment": "Single source of truth for device paths, labels, keys and limits. C: generated device/sdk/tg_contract.h (written by tg dev build). TS: import this file.",
   "name": "tinkerglass",
   "platform": "zv902",
-  "sdk": "1.4.0",
+  "sdk": "1.5.0",
   "index_format": 1,
   "paths": {
     "vendor_mount": "/vendor",
@@ -39,7 +39,13 @@
     "radio_firmware_set": "/vendor/modem_firmware/sparrow2/za530_pro",
     "radio_calibration": "/cali/sdr/nvram",
     "usb_sysfs": "/sys/bus/usb/devices",
-    "usb_nodes": "/dev/bus/usb"
+    "usb_nodes": "/dev/bus/usb",
+    "usb_otg_state": "/sys/class/typec_usb_0/typec_usb/otg_state",
+    "usb_otg_state_str": "/sys/class/typec_usb_0/typec_usb/otg_state_str",
+    "usb_otg_attach": "/sys/class/typec_usb_0/typec_usb/attach_state",
+    "usb_otg_vbus": "/sys/class/typec_usb_0/typec_usb/vbus_state",
+    "usb_android_state": "/sys/devices/virtual/android_usb/android0/state",
+    "usb_gadget_udc": "/sys/kernel/config/usb_gadget/g1/UDC"
   },
   "files": {
     "index": "index",
@@ -100,6 +106,7 @@
     "hub_socket": "hub/hub.sock",
     "hub_lock": "hub/hub.lock",
     "hub_imu_on": "hub/imu_on",
+    "hub_usb_host": "hub/usb_host",
     "link": "core/bin/tinkerglass_link",
     "link_lock": "link/link.lock",
     "app_ready": "ready"
@@ -172,6 +179,8 @@
     "hub_restart_max_ms": 60000,
     "hub_stop_ms": 5000,
     "hub_stopper_ms": 3000,
+    "hub_usb_lease_ms": 30000,
+    "hub_usb_switch_ms": 5000,
     "link_payload_max": 16384,
     "link_launch_take_ms": 2000,
     "link_ready_max_ms": 30000,

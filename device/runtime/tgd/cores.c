@@ -130,15 +130,22 @@ static void core_finish(tgd_core *c) {
             tgc_log('I', "tgd", "%s stopped", c->name);
         c->pid = 0;
     }
-    if (!c->imu_stopper) return;
+    if (!c->imu_stopper || !tgc_exists(c->path)) return;
     char p[TGC_PATH_MAX];
     tgc_join(p, sizeof p, TG_PATH_RUN, TG_FILE_HUB_IMU_ON);
-    if (!tgc_exists(p) || !tgc_exists(c->path)) return;
-    tgc_log('W', "tgd", "the hub left the MCU attitude stream marked on: running its stopper");
-    pid_t s = spawn(c->path, c->argv0, "-Z");
-    if (s < 0) return;
-    if (reap_by(s, tgc_mono_ms() + TG_LIMIT_HUB_STOPPER_MS))
-        tgc_log('E', "tgd", "hub stopper hung, killed");
+    if (tgc_exists(p)) {
+        tgc_log('W', "tgd", "the hub left the MCU attitude stream marked on: running its stopper");
+        pid_t s = spawn(c->path, c->argv0, "-Z");
+        if (s >= 0 && reap_by(s, tgc_mono_ms() + TG_LIMIT_HUB_STOPPER_MS))
+            tgc_log('E', "tgd", "hub stopper hung, killed");
+    }
+    tgc_join(p, sizeof p, TG_PATH_RUN, TG_FILE_HUB_USB_HOST);
+    if (tgc_exists(p)) {
+        tgc_log('W', "tgd", "the hub left USB in host mode: restoring peripheral");
+        pid_t s = spawn(c->path, c->argv0, "--usb-restore");
+        if (s >= 0 && reap_by(s, tgc_mono_ms() + TG_LIMIT_HUB_STOPPER_MS))
+            tgc_log('E', "tgd", "hub usb restore hung, killed");
+    }
 }
 
 void cores_poll(tgd_cores *s) {

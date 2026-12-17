@@ -4,9 +4,9 @@
 
 #define TG_NAME "tinkerglass"
 #define TG_SDK_MAJOR 1
-#define TG_SDK_MINOR 4
+#define TG_SDK_MINOR 5
 #define TG_SDK_PATCH 0
-#define TG_SDK_VERSION "1.4.0"
+#define TG_SDK_VERSION "1.5.0"
 #define TG_INDEX_FORMAT 1
 
 #define TG_PATH_VENDOR_MOUNT "/vendor"
@@ -44,6 +44,12 @@
 #define TG_PATH_RADIO_CALIBRATION "/cali/sdr/nvram"
 #define TG_PATH_USB_SYSFS "/sys/bus/usb/devices"
 #define TG_PATH_USB_NODES "/dev/bus/usb"
+#define TG_PATH_USB_OTG_STATE "/sys/class/typec_usb_0/typec_usb/otg_state"
+#define TG_PATH_USB_OTG_STATE_STR "/sys/class/typec_usb_0/typec_usb/otg_state_str"
+#define TG_PATH_USB_OTG_ATTACH "/sys/class/typec_usb_0/typec_usb/attach_state"
+#define TG_PATH_USB_OTG_VBUS "/sys/class/typec_usb_0/typec_usb/vbus_state"
+#define TG_PATH_USB_ANDROID_STATE "/sys/devices/virtual/android_usb/android0/state"
+#define TG_PATH_USB_GADGET_UDC "/sys/kernel/config/usb_gadget/g1/UDC"
 
 #define TG_FILE_INDEX "index"
 #define TG_FILE_MENU "menu"
@@ -100,6 +106,7 @@
 #define TG_FILE_HUB_SOCKET "hub/hub.sock"
 #define TG_FILE_HUB_LOCK "hub/hub.lock"
 #define TG_FILE_HUB_IMU_ON "hub/imu_on"
+#define TG_FILE_HUB_USB_HOST "hub/usb_host"
 #define TG_FILE_LINK "core/bin/tinkerglass_link"
 #define TG_FILE_LINK_LOCK "link/link.lock"
 #define TG_FILE_APP_READY "ready"
@@ -168,6 +175,8 @@
 #define TG_LIMIT_HUB_RESTART_MAX_MS 60000
 #define TG_LIMIT_HUB_STOP_MS 5000
 #define TG_LIMIT_HUB_STOPPER_MS 3000
+#define TG_LIMIT_HUB_USB_LEASE_MS 30000
+#define TG_LIMIT_HUB_USB_SWITCH_MS 5000
 #define TG_LIMIT_LINK_PAYLOAD_MAX 16384
 #define TG_LIMIT_LINK_LAUNCH_TAKE_MS 2000
 #define TG_LIMIT_LINK_READY_MAX_MS 30000

@@ -57,6 +57,13 @@ const mcuLog = (r: Root) => read(r, "mcu.log").split("\n").filter(Boolean);
 const starts = (r: Root) => mcuLog(r).filter((l) => l.startsWith("start")).length;
 const stops = (r: Root) => mcuLog(r).filter((l) => l.startsWith("stop")).length;
 const marker = (r: Root) => existsSync(join(r.dir, "data/tinkerglass/run/hub/imu_on"));
+const usbMarker = (r: Root) => existsSync(join(r.dir, "data/tinkerglass/run/hub/usb_host"));
+const usbRole = (r: Root) => read(r, "usb/otg_state_str").trim() || "peripheral";
+const usbLog = (r: Root) => read(r, "usb.log").split("\n").filter(Boolean);
+function setUsb(r: Root, files: Record<string, string>) {
+  mkdirSync(join(r.dir, "usb"), { recursive: true });
+  for (const [k, v] of Object.entries(files)) writeFileSync(join(r.dir, "usb", k), `${v}\n`);
+}
 const log = (r: Root) => read(r, "data/tinkerglass/log/tinkerglass.log");
 const exited = (c: ChildProcess) => new Promise<number | null>((res) => {
   if (c.exitCode !== null || c.signalCode !== null) res(c.exitCode); else c.on("exit", (code) => res(code));
@@ -98,7 +105,7 @@ describe("hub: IMU provider", () => {
     const t0 = Date.now();
     const out = await run(r, "a", "sub", "100");
     const ms = Date.now() - t0;
-    assert.match(out, /welcome pid=\d+ topics=2\n/);
+    assert.match(out, /welcome pid=\d+ topics=6\n/);
     assert.match(out, /subscribe 0\n/);
     assert.match(out, /samples 100 first=\d+ last=\d+ gaps=0 events=0\n/);
     assert.match(out, /unsubscribe 0\n/);
@@ -369,5 +376,175 @@ describe("hub under tgd", () => {
     assert.deepEqual([starts(r), stops(r)], [2, 2]);
     assert.ok(!marker(r));
     assert.equal(await exited(b.p), 1);
+  });
+
+  test("tgd stop restores USB peripheral via --usb-restore if the hub died with the usb_host marker", async () => {
+    const r = install();
+    setUsb(r, { otg_state_str: "peripheral", android0_state: "DISCONNECTED", vbus_state: "1", udc: "f9100000.usb" });
+    const s = spawn(TGD, ["start"], { env: r.env, stdio: "ignore" });
+    procs.push(s);
+    await until(() => existsSync(join(r.dir, "data/tinkerglass/run/hub/hub.sock")), 6000, "hub socket");
+    const c = client(r, "bfconfig", "usb-hold");
+    await until(() => usbRole(r) === "host" && usbMarker(r), 4000, "USB host active");
+    const hubPid = Number(read(r, "data/tinkerglass/run/hub/hub.lock").trim());
+    // Stop the session while simultaneously killing the hub so tgd's cores_finish() must run --usb-restore.
+    process.kill(hubPid, "SIGSTOP");
+    const stop = spawnSync(TGD, ["stop"], { env: r.env, encoding: "utf8" });
+    assert.match(stop.stdout, /"ok":true/);
+    await exited(s);
+    assert.equal(usbRole(r), "peripheral", "tgd restored peripheral via --usb-restore");
+    assert.ok(!usbMarker(r), "usb_host marker removed after restore");
+    assert.match(log(r), /left USB in host mode: restoring peripheral/);
+    c.p.kill("SIGKILL");
+    await exited(c.p);
+  });
+});
+
+describe("hub: USB host provider", () => {
+  test("forced host lifecycle: switches 0 -> 2, reports bus-3 FC device, restores 0 -> 1 on release", async () => {
+    const r = makeRoot();
+    setUsb(r, { otg_state_str: "peripheral", android0_state: "DISCONNECTED", vbus_state: "1",
+      device: "0483:5740 ttyACM0", udc: "f9100000.usb" });
+    const h = await startHub(r);
+    const out = await run(r, "bfconfig", "usb-try");
+    assert.match(out, /usb_acquire 0 ok\n/);
+    assert.match(out, /usb role=3 flags=15 vid=0483 pid=5740 tty=ttyACM0\n/);
+    assert.match(out, /usb_release 0\n/);
+    await until(() => usbRole(r) === "peripheral" && !usbMarker(r), 3000, "USB peripheral restored");
+    assert.deepEqual(usbLog(r), ["action 0", "action 2", "action 0", "action 1"], "always transitions through idle (0)");
+    await stopHub(h);
+  });
+
+  test("hardware M7 DRP host already active: adopted without bouncing otg_state or writing marker", async () => {
+    const r = makeRoot();
+    setUsb(r, { otg_state_str: "host", android0_state: "DISCONNECTED", vbus_state: "1", device: "0483:5740 ttyACM0" });
+    const h = await startHub(r);
+    const out = await run(r, "bfconfig", "usb-try");
+    assert.match(out, /usb_acquire 0 ok\n/);
+    // flags = VBUS(2) | DEVICE(4) | ACM(8) = 14 (no FORCED bit 1)
+    assert.match(out, /usb role=3 flags=14 vid=0483 pid=5740 tty=ttyACM0\n/);
+    assert.match(out, /usb_release 0\n/);
+    assert.deepEqual(usbLog(r), [], "hardware DRP host is never bounced");
+    assert.equal(usbRole(r), "host", "M7 DRP state left alone on release");
+    assert.ok(!usbMarker(r));
+    await stopHub(h);
+  });
+
+  test("conflicts refused with TG_HUB_E_BUSY: second subscriber, video.lock, and active PC host", async () => {
+    const r = makeRoot();
+    setUsb(r, { otg_state_str: "peripheral", android0_state: "CONFIGURED", vbus_state: "1" });
+    const h = await startHub(r);
+
+    // 1. Active PC USB host (android0=CONFIGURED)
+    let out = await run(r, "bfconfig", "usb-try");
+    assert.match(out, /usb_acquire -10 resource busy/);
+    assert.deepEqual(usbLog(r), []);
+
+    // 2. video.lock held (pcdisplay / screencast)
+    setUsb(r, { android0_state: "DISCONNECTED" });
+    const vid = client(r, "pcdisplay", "lock-video");
+    await until(() => /locked\n/.test(vid.out()), 2000, "video.lock acquired");
+    out = await run(r, "bfconfig", "usb-try");
+    assert.match(out, /usb_acquire -10 resource busy/);
+    assert.deepEqual(usbLog(r), []);
+    vid.p.kill("SIGKILL");
+    await exited(vid.p);
+
+    // 3. Exclusive second subscriber while first holds lease
+    const holder = client(r, "bf1", "usb-hold");
+    await until(() => /usb role=3 /.test(holder.out()), 3000, "bf1 holds host");
+    out = await run(r, "bf2", "usb-try");
+    assert.match(out, /usb_acquire -10 resource busy/);
+    holder.p.kill("SIGKILL");
+    await exited(holder.p);
+    await until(() => usbRole(r) === "peripheral" && !usbMarker(r), 3000, "restored after holder died");
+    await stopHub(h);
+  });
+
+  test("client SIGKILL restores peripheral automatically", async () => {
+    const r = makeRoot();
+    setUsb(r, { otg_state_str: "idle", android0_state: "DISCONNECTED", vbus_state: "1" });
+    const h = await startHub(r);
+    const c = client(r, "bfconfig", "usb-hold");
+    await until(() => usbRole(r) === "host" && usbMarker(r), 3000, "host active");
+    c.p.kill("SIGKILL");
+    await exited(c.p);
+    await until(() => usbRole(r) === "peripheral" && !usbMarker(r), 3000, "peripheral restored on client death");
+    assert.deepEqual(usbLog(r), ["action 2", "action 0", "action 1"], "already idle -> direct 2, restore 0 -> 1");
+    await stopHub(h);
+  });
+
+  test("watchdog revokes hung client without keepalive; periodic keepalive extends lease", async () => {
+    const r = makeRoot({ TG_TEST_USB_LEASE_MS: "350" });
+    setUsb(r, { otg_state_str: "peripheral", android0_state: "DISCONNECTED", vbus_state: "1" });
+    const h = await startHub(r);
+
+    // Keepalive keeps lease alive well past 350 ms (5 * 120 ms = 600 ms)
+    const kept = await run(r, "good", "usb-keep", "120", "5");
+    assert.match(kept, /usb_acquire 0\n/);
+    assert.equal((kept.match(/keepalive 0\n/g) ?? []).length, 5);
+    assert.match(kept, /usb_release 0\n/);
+    await until(() => usbRole(r) === "peripheral" && !usbMarker(r), 3000, "restored after keepalive release");
+
+    // Hung client (no keepalive) gets TG_HUB_E_TIMEOUT (-8) and peripheral is restored
+    const hung = client(r, "hung", "usb-hold");
+    await exited(hung.p);
+    assert.match(hung.out(), /event -8\n/);
+    await until(() => usbRole(r) === "peripheral" && !usbMarker(r), 3000, "restored after watchdog expiry");
+    assert.match(log(r), /USB host lease expired/);
+    await stopHub(h);
+  });
+
+  test("hub SIGKILL with stale usb_host marker: next hub start and --usb-restore CLI recover peripheral (with UDC rebind fallback)", async () => {
+    const r = makeRoot();
+    setUsb(r, { otg_state_str: "peripheral", android0_state: "DISCONNECTED", vbus_state: "1", udc: "" });
+    const h = await startHub(r);
+    const c = client(r, "bfconfig", "usb-hold");
+    await until(() => usbRole(r) === "host" && usbMarker(r), 3000, "host active");
+
+    // Without -f, --usb-restore refuses to touch USB owned by a running hub
+    let p = spawnSync(HUB, ["--usb-restore"], { env: r.env, encoding: "utf8" });
+    assert.equal(p.status, 0);
+    assert.match(p.stderr, /USB belongs to the running hub/);
+    assert.equal(usbRole(r), "host");
+
+    // Hub dies via SIGKILL: marker and host mode remain
+    h.kill("SIGKILL");
+    await exited(h);
+    await exited(c.p);
+    assert.equal(usbRole(r), "host");
+    assert.ok(usbMarker(r));
+
+    // Next hub start sees stale marker, restores peripheral, and rebinds empty UDC
+    const h2 = await startHub(r);
+    await until(() => usbRole(r) === "peripheral" && !usbMarker(r), 3000, "next hub restored peripheral");
+    assert.ok(usbLog(r).some((l) => l.startsWith("rebind ")), "empty UDC triggered emergency rebind fallback");
+    assert.match(log(r), /an earlier hub may have left USB in host mode/);
+    await stopHub(h2);
+
+    // Offline --usb-restore -f also works directly when no hub runs
+    setUsb(r, { otg_state_str: "host", udc: "f9100000.usb" });
+    p = spawnSync(HUB, ["--usb-restore", "-f"], { env: r.env, encoding: "utf8" });
+    assert.equal(p.status, 0);
+    assert.equal(usbRole(r), "peripheral");
+  });
+
+  test("hardware write error and switch timeout fail safely without leaking marker", async () => {
+    const r1 = makeRoot({ TG_TEST_USB_FAIL: "write" });
+    setUsb(r1, { otg_state_str: "peripheral", android0_state: "DISCONNECTED" });
+    const h1 = await startHub(r1);
+    const out1 = await run(r1, "bfconfig", "usb-try");
+    assert.match(out1, /usb_acquire -6 /);
+    assert.ok(!usbMarker(r1));
+    await stopHub(h1);
+
+    const r2 = makeRoot({ TG_TEST_USB_FAIL: "no-settle", TG_TEST_USB_SWITCH_MS: "250" });
+    setUsb(r2, { otg_state_str: "idle", android0_state: "DISCONNECTED" });
+    const h2 = await startHub(r2);
+    const c2 = client(r2, "bfconfig", "usb-hold");
+    await exited(c2.p);
+    assert.match(c2.out(), /event -6\n/);
+    assert.match(log(r2), /timed out waiting for USB host mode/);
+    await stopHub(h2);
   });
 });

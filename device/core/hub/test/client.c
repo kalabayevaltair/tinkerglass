@@ -8,10 +8,16 @@
  *   client NAME version V      say HELLO as protocol version V
  *   client NAME garbage        send a packet that is no hub message
  *   client NAME topic T        subscribe topic T
+ *   client NAME usb-try        acquire USB_HOST, print status, release if ok
+ *   client NAME usb-hold       acquire USB_HOST, print samples/events until killed (no keepalive)
+ *   client NAME usb-keep MS N  acquire USB_HOST, send N keepalives every MS ms, then release
+ *   client NAME lock-video     hold flock(LOCK_EX) on $TG_RUN_ROOT/video.lock until killed
  *
  * Prints one line per result ("ok …", "samples …", "status …") on stdout.
  */
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/file.h>
 
 #include "tg_hub.h"
 
@@ -115,6 +121,73 @@ int main(int argc, char **argv) {
         printf("subscribe %d\n", tg_hub_subscribe(fd, atoi(argv[3])));
         tg_hub_close(fd);
         return 0;
+    }
+    if (!strcmp(mode, "usb-try")) {
+        int fd = open_or_die(name);
+        int st = tg_hub_usb_acquire(fd);
+        printf("usb_acquire %d %s\n", st, tg_hub_strerror(st));
+        if (st == TG_HUB_OK) {
+            tg_hub_msg m;
+            for (int i = 0; i < 10; i++) {
+                int r = tg_hub_recv(fd, &m, 500);
+                if (r <= 0) break;
+                if (m.hdr.type == TG_HUB_EVENT) { printf("event %d\n", m.hdr.status); break; }
+                if (m.hdr.type == TG_HUB_SAMPLE && m.hdr.topic == TG_HUB_TOPIC_USB_HOST) {
+                    printf("usb role=%u flags=%u vid=%04x pid=%04x tty=%s\n",
+                           m.u.usb.role, m.u.usb.flags, m.u.usb.vid, m.u.usb.pid, m.u.usb.tty);
+                    if (m.u.usb.role == TG_HUB_USB_HOST) break;
+                }
+            }
+            printf("usb_release %d\n", tg_hub_usb_release(fd));
+        }
+        tg_hub_close(fd);
+        return 0;
+    }
+    if (!strcmp(mode, "usb-hold")) {
+        int fd = open_or_die(name);
+        int st = tg_hub_usb_acquire(fd);
+        printf("usb_acquire %d\n", st);
+        if (st != TG_HUB_OK) { tg_hub_close(fd); return 1; }
+        tg_hub_msg m;
+        for (;;) {
+            int r = tg_hub_recv(fd, &m, 500);
+            if (r < 0) { printf("closed\n"); break; }
+            if (r == 0) continue;
+            if (m.hdr.type == TG_HUB_EVENT) {
+                printf("event %d\n", m.hdr.status);
+                if (m.hdr.status == TG_HUB_E_TIMEOUT || m.hdr.status == TG_HUB_E_FAILED ||
+                    m.hdr.status == TG_HUB_E_UNAVAILABLE) break;
+            } else if (m.hdr.type == TG_HUB_SAMPLE && m.hdr.topic == TG_HUB_TOPIC_USB_HOST) {
+                printf("usb role=%u flags=%u vid=%04x pid=%04x tty=%s\n",
+                       m.u.usb.role, m.u.usb.flags, m.u.usb.vid, m.u.usb.pid, m.u.usb.tty);
+            }
+        }
+        tg_hub_close(fd);
+        return 0;
+    }
+    if (!strcmp(mode, "usb-keep") && argc >= 5) {
+        int interval_ms = atoi(argv[3]);
+        int count = atoi(argv[4]);
+        int fd = open_or_die(name);
+        int st = tg_hub_usb_acquire(fd);
+        printf("usb_acquire %d\n", st);
+        if (st != TG_HUB_OK) { tg_hub_close(fd); return 1; }
+        for (int i = 0; i < count; i++) {
+            usleep((useconds_t)interval_ms * 1000u);
+            printf("keepalive %d\n", tg_hub_usb_keepalive(fd));
+        }
+        printf("usb_release %d\n", tg_hub_usb_release(fd));
+        tg_hub_close(fd);
+        return 0;
+    }
+    if (!strcmp(mode, "lock-video")) {
+        const char *root = getenv("TG_RUN_ROOT");
+        char p[256];
+        snprintf(p, sizeof p, "%s/%s", root && *root ? root : TG_PATH_RUN, TG_FILE_VIDEO_LOCK);
+        int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) < 0) { printf("lock failed\n"); return 2; }
+        printf("locked\n");
+        for (;;) pause();
     }
     return 2;
 }

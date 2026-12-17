@@ -42,7 +42,7 @@
 #define HELLO_TIMEOUT_MS 2000
 #define SNDBUF 16384                 /* per client: about 15 queued samples, then drops */
 
-static const hub_provider *const g_providers[] = { &hub_imu };
+static const hub_provider *const g_providers[] = { &hub_imu, &hub_usb };
 #define NPROV ((int)(sizeof g_providers / sizeof g_providers[0]))
 
 typedef struct client {
@@ -131,6 +131,18 @@ void hub_event(int topic, int status) {
             send_msg(&g_cl[i], &m, sizeof(tg_hub_hdr));
 }
 
+void hub_drop_topic(int topic, int status) {
+    if (topic <= 0 || topic >= TG_HUB_TOPIC_MAX) return;
+    uint32_t bit = 1u << topic;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        client *c = &g_cl[i];
+        if (c->fd < 0 || !(c->subs & bit)) continue;
+        if (!c->pending_len) reply(c, TG_HUB_EVENT, topic, status, 0, NULL, 0);
+        c->subs &= ~bit;
+        if (g_nsubs[topic] > 0) g_nsubs[topic]--;
+    }
+}
+
 /* ---- clients ---------------------------------------------------------------- */
 
 static void unsubscribe(client *c, int topic) {
@@ -144,15 +156,26 @@ static void unsubscribe(client *c, int topic) {
     }
 }
 
-static void subscribe(client *c, int topic) {
+static int subscribe(client *c, int topic) {
+    const hub_provider *p = provider(topic);
+    if (!p) return TG_HUB_E_TOPIC;
     uint32_t bit = 1u << topic;
-    if (c->subs & bit) return;
-    c->subs |= bit;
-    if (g_nsubs[topic]++ == 0) {
-        const hub_provider *p = provider(topic);
-        tgc_log('I', "hub", "%s: first subscriber (%s, pid %d)", p->name, c->name, (int)c->pid);
-        p->start();
+    if (c->subs & bit) {
+        if (p->keepalive) return p->keepalive(tgc_mono_ms());
+        return TG_HUB_OK;
     }
+    if (p->exclusive && g_nsubs[topic] > 0) {
+        tgc_log('W', "hub", "%s: refused %s (pid %d): exclusive topic busy", p->name, c->name, (int)c->pid);
+        return TG_HUB_E_BUSY;
+    }
+    if (g_nsubs[topic] == 0) {
+        tgc_log('I', "hub", "%s: first subscriber (%s, pid %d)", p->name, c->name, (int)c->pid);
+        int rc = p->start(c->name, c->pid);
+        if (rc < 0) return rc;
+    }
+    c->subs |= bit;
+    g_nsubs[topic]++;
+    return TG_HUB_OK;
 }
 
 static void drop_client(client *c, const char *why) {
@@ -216,13 +239,25 @@ static void handle_request(client *c) {
         reply(c, TG_HUB_WELCOME, 0, TG_HUB_OK, m.hdr.seq, &w, sizeof w);
         return;
     }
-    case TG_HUB_SUB:
+    case TG_HUB_SUB: {
+        if (!provider(topic)) { reply(c, TG_HUB_REPLY, topic, TG_HUB_E_TOPIC, m.hdr.seq, NULL, 0); return; }
+        int st = subscribe(c, topic);
+        reply(c, TG_HUB_REPLY, topic, st, m.hdr.seq, NULL, 0);
+        return;
+    }
     case TG_HUB_UNSUB:
         if (!provider(topic)) { reply(c, TG_HUB_REPLY, topic, TG_HUB_E_TOPIC, m.hdr.seq, NULL, 0); return; }
-        if (m.hdr.type == TG_HUB_SUB) subscribe(c, topic);
-        else unsubscribe(c, topic);
+        unsubscribe(c, topic);
         reply(c, TG_HUB_REPLY, topic, TG_HUB_OK, m.hdr.seq, NULL, 0);
         return;
+    case TG_HUB_KEEPALIVE: {
+        const hub_provider *p = provider(topic);
+        if (!p) { reply(c, TG_HUB_REPLY, topic, TG_HUB_E_TOPIC, m.hdr.seq, NULL, 0); return; }
+        if (!(c->subs & (1u << topic))) { reply(c, TG_HUB_REPLY, topic, TG_HUB_E_PROTO, m.hdr.seq, NULL, 0); return; }
+        int st = p->keepalive ? p->keepalive(tgc_mono_ms()) : TG_HUB_OK;
+        reply(c, TG_HUB_REPLY, topic, st, m.hdr.seq, NULL, 0);
+        return;
+    }
     default:                         /* hub → client types sent by a client */
         reply(c, TG_HUB_REPLY, topic, TG_HUB_E_PROTO, m.hdr.seq, NULL, 0);
         return;
@@ -377,11 +412,14 @@ int main(int argc, char **argv) {
     int rc;
     if (argc >= 2 && !strcmp(argv[1], "--imu-helper")) rc = imu_helper_main();
     else if (argc >= 2 && !strcmp(argv[1], "-Z")) rc = imu_stop_cli(argc >= 3 && !strcmp(argv[2], "-f"));
+    else if (argc >= 2 && !strcmp(argv[1], "--usb-restore")) rc = usb_restore_cli(argc >= 3 && !strcmp(argv[2], "-f"));
     else if (argc == 1) rc = run_hub();
     else {
-        fprintf(stderr, "usage: tinkerglass_hub            the hub (tgd starts it with the session)\n"
-                        "       tinkerglass_hub -Z [-f]    send the MCU head-attitude stop (recovery);\n"
-                        "                               -f: even while a hub runs\n");
+        fprintf(stderr, "usage: tinkerglass_hub                 the hub (tgd starts it with the session)\n"
+                        "       tinkerglass_hub -Z [-f]         send the MCU head-attitude stop (recovery);\n"
+                        "                                       -f: even while a hub runs\n"
+                        "       tinkerglass_hub --usb-restore [-f] restore USB peripheral mode (recovery);\n"
+                        "                                       -f: even while a hub runs or no marker exists\n");
         rc = 2;
     }
     _exit(rc);                       /* the bus framework's atexit handlers never run */
