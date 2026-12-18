@@ -813,6 +813,7 @@ static tg_ui *open_common(const char *app, int popup, int x, int y, int w, int h
     else tgc_join(fonts, sizeof fonts, TG_PATH_CURRENT, TG_FILE_UI_FONTS);
     ui->px = calloc((size_t)TG_UI_W * TG_UI_H, 4);
     if (!ui->px || ui_fonts_load(ui, fonts) < 0) goto fail;
+    tg_ui_load_palette(ui);   /* the theme in force, for programs that never poll the file */
     if (popup) {
         /* the UI shows the card over itself; wait for core.display to say so */
         int rc = popup_open(ui);
