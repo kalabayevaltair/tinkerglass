@@ -16,6 +16,8 @@
  *   write       usb_hw_write_otg_action() fails with EIO
  *   no-settle   writes succeed and are logged, but otg_state_str stays unchanged (switch timeout)
  *   udc         usb_hw_bind_udc() fails with EIO and leaves udc empty
+ *   udc-busy    usb_hw_bind_udc() defers with EBUSY (gadget switch in progress)
+ *   android-err android0_state appears unreadable (fail-closed outside host mode)
  */
 #ifdef TG_HOST
 #ifndef _GNU_SOURCE
@@ -91,10 +93,14 @@ int usb_hw_probe(usb_hw_state *out) {
         out->vbus = 1;
     }
 
-    usb_path(p, sizeof p, "android0_state");
-    if (tgc_read(p, b, sizeof b) > 0) {
-        trim_nl(b);
-        out->pc_configured = !strcmp(b, "CONFIGURED");
+    if (fail_mode("android-err")) {
+        if (out->role != TG_HUB_USB_HOST) out->pc_configured = 1;
+    } else {
+        usb_path(p, sizeof p, "android0_state");
+        if (tgc_read(p, b, sizeof b) > 0) {
+            trim_nl(b);
+            out->pc_configured = strcmp(b, "DISCONNECTED") != 0;
+        }
     }
 
     if (out->role == TG_HUB_USB_HOST) {
@@ -153,6 +159,11 @@ int usb_hw_bind_udc(void) {
     char dir[TGC_PATH_MAX], p[TGC_PATH_MAX];
     tgc_path(dir, sizeof dir, "/usb");
     tgc_mkdirs(dir, 0755);
+    if (fail_mode("udc-busy")) {
+        usb_log_line("bind-udc-busy\n");
+        errno = EBUSY;
+        return -1;
+    }
     usb_log_line("bind-udc f9100000.usb\n");
     if (fail_mode("udc")) {
         errno = EIO;

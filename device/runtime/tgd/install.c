@@ -617,6 +617,14 @@ int cmd_rollback(const char *from, const char *id, const char *to) {
     idx_free(&x);
     if (strcmp(indexed, other)) return tgd_fail("index does not match rollback target %s", other);
     if (from && tgd_stop_to_stock() < 0) return tgd_fail("session did not stop");
+    char marker[TGC_PATH_MAX], cur_hub[TGC_PATH_MAX];
+    PJ(marker, TG_PATH_RUN, TG_FILE_HUB_USB_HOST);
+    if (tgc_exists(marker)) {
+        snprintf(cur_hub, sizeof cur_hub, "%s/%s/%s", root, cur, TG_FILE_HUB);
+        if (cores_usb_restore(cur_hub) < 0)
+            return tgd_fail("USB peripheral recovery incomplete (%s still present); not rolling back to %s",
+                            TG_FILE_HUB_USB_HOST, other);
+    }
     if (vendor_rw() < 0) { vendor_ro(); return rollback_result(0, cur, "cannot remount /vendor read-write"); }
     /* the target's own boot rc, as its commit published it: the replaced version's may not fit it */
     int rc_ready = g_ram ? 0 : prepare_rc(rcsrc[0] ? rcsrc : NULL);

@@ -30,9 +30,13 @@ static long core_tmo(const char *env, long dflt) {
 }
 #define RESTART_MIN_MS core_tmo("TG_TEST_HUB_RESTART_MS", TG_LIMIT_HUB_RESTART_MIN_MS)
 #define STOP_MS core_tmo("TG_TEST_HUB_STOP_MS", TG_LIMIT_HUB_STOP_MS)
+#define USB_RESTORE_MS core_tmo("TG_TEST_USB_RESTORE_MS", TG_LIMIT_HUB_USB_SWITCH_MS + TG_LIMIT_HUB_STOPPER_MS)
+#define USB_RESTORE_RETRY_DELAY_MS 20
 #else
 #define RESTART_MIN_MS TG_LIMIT_HUB_RESTART_MIN_MS
 #define STOP_MS TG_LIMIT_HUB_STOP_MS
+#define USB_RESTORE_MS (TG_LIMIT_HUB_USB_SWITCH_MS + TG_LIMIT_HUB_STOPPER_MS)
+#define USB_RESTORE_RETRY_DELAY_MS 200
 #endif
 
 static void core_setup(tgd_core *c, const char *name, const char *file, int imu_stopper, int pass_dir,
@@ -110,15 +114,57 @@ static void core_term(tgd_core *c) {
 }
 
 /* Wait for pid until deadline (monotonic ms), then SIGKILL. 1 if it had to be killed. */
-static int reap_by(pid_t pid, int64_t deadline) {
+static int reap_by_status(pid_t pid, int64_t deadline, int *status_out) {
+    int st = 0;
     for (;;) {
-        if (waitpid(pid, NULL, WNOHANG) == pid) return 0;
+        if (waitpid(pid, &st, WNOHANG) == pid) {
+            if (status_out) *status_out = st;
+            return 0;
+        }
         if (tgc_mono_ms() >= deadline) break;
         tgc_sleep_ms(50);
     }
     kill(pid, SIGKILL);
-    waitpid(pid, NULL, 0);
+    waitpid(pid, &st, 0);
+    if (status_out) *status_out = st;
     return 1;
+}
+
+static int reap_by(pid_t pid, int64_t deadline) {
+    return reap_by_status(pid, deadline, NULL);
+}
+
+int cores_usb_restore(const char *hub_path) {
+    char p[TGC_PATH_MAX];
+    tgc_join(p, sizeof p, TG_PATH_RUN, TG_FILE_HUB_USB_HOST);
+    if (!tgc_exists(p)) return 0;
+    if (!hub_path || !*hub_path || !tgc_exists(hub_path)) {
+        tgc_log('E', "tgd", "USB host recovery marker present, but hub binary is missing");
+        return -1;
+    }
+    const char *base = strrchr(hub_path, '/');
+    const char *argv0 = base ? base + 1 : hub_path;
+    for (int attempt = 1; attempt <= 2; attempt++) {
+        tgc_log('W', "tgd", "the hub left USB in host mode: restoring peripheral (attempt %d/2)", attempt);
+        pid_t s = spawn(hub_path, argv0, "--usb-restore");
+        if (s < 0) {
+            tgc_log('E', "tgd", "hub usb restore fork failed: %s", strerror(errno));
+        } else {
+            int st = 0;
+            int killed = reap_by_status(s, tgc_mono_ms() + USB_RESTORE_MS, &st);
+            if (!killed && WIFEXITED(st) && WEXITSTATUS(st) == 0 && !tgc_exists(p)) return 0;
+            if (killed) tgc_log('E', "tgd", "hub usb restore hung (attempt %d/2), killed", attempt);
+            else if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
+                tgc_log('E', "tgd", "hub usb restore failed (attempt %d/2, status=%d)",
+                        attempt, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+            else
+                tgc_log('E', "tgd", "hub usb restore exited 0 but %s still exists (attempt %d/2)",
+                        TG_FILE_HUB_USB_HOST, attempt);
+        }
+        if (!tgc_exists(p)) return 0;
+        if (attempt < 2) tgc_sleep_ms(USB_RESTORE_RETRY_DELAY_MS);
+    }
+    return tgc_exists(p) ? -1 : 0;
 }
 
 static void core_finish(tgd_core *c) {
@@ -139,13 +185,7 @@ static void core_finish(tgd_core *c) {
         if (s >= 0 && reap_by(s, tgc_mono_ms() + TG_LIMIT_HUB_STOPPER_MS))
             tgc_log('E', "tgd", "hub stopper hung, killed");
     }
-    tgc_join(p, sizeof p, TG_PATH_RUN, TG_FILE_HUB_USB_HOST);
-    if (tgc_exists(p)) {
-        tgc_log('W', "tgd", "the hub left USB in host mode: restoring peripheral");
-        pid_t s = spawn(c->path, c->argv0, "--usb-restore");
-        if (s >= 0 && reap_by(s, tgc_mono_ms() + TG_LIMIT_HUB_USB_SWITCH_MS + TG_LIMIT_HUB_STOPPER_MS))
-            tgc_log('E', "tgd", "hub usb restore hung, killed");
-    }
+    (void)cores_usb_restore(c->path);
 }
 
 void cores_poll(tgd_cores *s) {

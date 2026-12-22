@@ -17,7 +17,7 @@
  *
  * Conflict checks before granting a lease:
  *   - exclusive topic: a second subscriber is refused synchronously with TG_HUB_E_BUSY
- *   - android0/state == CONFIGURED (PC USB host attached): refused with TG_HUB_E_BUSY
+ *   - android0/state != DISCONNECTED or unreadable (PC connecting/active): TG_HUB_E_BUSY
  *   - restore in progress: refused with TG_HUB_E_BUSY until peripheral settles
  */
 #ifndef _GNU_SOURCE
@@ -45,7 +45,8 @@ static long env_ms(const char *name, long dflt) {
 #define USB_SWITCH_MS()      env_ms("TG_TEST_USB_SWITCH_MS", TG_LIMIT_HUB_USB_SWITCH_MS)
 #define RESTORE_RETRY_MIN_MS() env_ms("TG_TEST_USB_RETRY_MS", 100)
 #define RESTORE_RETRY_MAX_MS 1000
-#define IDLE_SETTLE_MS       20
+#define IDLE_SETTLE_MS()     env_ms("TG_TEST_USB_IDLE_MS", 20)
+#define UDC_GRACE_MS()       env_ms("TG_TEST_USB_UDC_GRACE_MS", 50)
 #define UDC_BIND_MS          250
 #define PUBLISH_PERIOD_MS    100
 #else
@@ -53,7 +54,8 @@ static long env_ms(const char *name, long dflt) {
 #define USB_SWITCH_MS()      ((long)TG_LIMIT_HUB_USB_SWITCH_MS)
 #define RESTORE_RETRY_MIN_MS() 1000L
 #define RESTORE_RETRY_MAX_MS 10000L
-#define IDLE_SETTLE_MS       200
+#define IDLE_SETTLE_MS()     200L
+#define UDC_GRACE_MS()       500L
 #define UDC_BIND_MS          1500
 #define PUBLISH_PERIOD_MS    500
 #endif
@@ -73,6 +75,7 @@ static int g_forced;                  /* 1 = hub switched otg_state and owes per
 static int g_udc_bind_tried;          /* 1 = direct UDC bind already attempted in current restore cycle */
 static int64_t g_step_at;             /* monotonic ms for next idle->target write or retry */
 static int64_t g_switch_deadline;     /* monotonic ms deadline for role/UDC transition */
+static int64_t g_periph_since;        /* monotonic ms when peripheral role was first observed in restore */
 static int64_t g_lease_deadline;      /* monotonic ms watchdog deadline for keepalive */
 static int64_t g_last_pub;            /* monotonic ms of last published tg_hub_usb sample */
 static long g_restore_backoff_ms;     /* current backoff for USB_ST_RESTORE_RETRY */
@@ -84,6 +87,7 @@ static void marker_path(char *p, size_t n) { tgc_join(p, n, TG_PATH_RUN, TG_FILE
 static void finish_to_idle(void) {
     g_forced = 0;
     g_udc_bind_tried = 0;
+    g_periph_since = 0;
     g_restore_backoff_ms = RESTORE_RETRY_MIN_MS();
     g_have_last_sample = 0;
     g_st = USB_ST_IDLE;
@@ -146,13 +150,20 @@ static void publish_state(const usb_hw_state *hw, int64_t now, int force) {
 }
 
 /* Complete restoration only when both peripheral role AND g1/UDC binding are confirmed.
- * Returns 1 if restoration is complete, 0 if UDC is still unbound. */
-static int complete_if_udc_ready(void) {
+ * Gives init/tgd usb/tg-usbd UDC_GRACE_MS to bind first, and defers on EBUSY while a gadget
+ * mode switch is in progress. Returns 1 if restoration is complete, 0 if still pending. */
+static int complete_if_udc_ready(int64_t now) {
     if (!usb_hw_udc_bound()) {
+        if (!g_periph_since) g_periph_since = now;
+        if (now - g_periph_since < UDC_GRACE_MS()) return 0;
         if (!g_udc_bind_tried) {
-            g_udc_bind_tried = 1;
-            if (usb_hw_bind_udc() < 0)
+            if (usb_hw_bind_udc() < 0) {
+                if (errno == EBUSY) return 0; /* gadget mode switch owns g1/UDC; retry later */
+                g_udc_bind_tried = 1;
                 tgc_log('E', "hub.usb", "direct UDC bind failed: %s", strerror(errno));
+            } else {
+                g_udc_bind_tried = 1;
+            }
         }
         if (!usb_hw_udc_bound()) return 0;
     }
@@ -167,6 +178,7 @@ static void enter_restore_retry(int64_t now, const char *why) {
     tgc_log('E', "hub.usb", "peripheral restore incomplete (%s); marker kept, retrying in %ld ms", why, delay);
     g_st = USB_ST_RESTORE_RETRY;
     g_udc_bind_tried = 0;
+    g_periph_since = 0;
     g_step_at = now + delay;
     g_restore_backoff_ms = delay * 2 > RESTORE_RETRY_MAX_MS ? RESTORE_RETRY_MAX_MS : delay * 2;
 }
@@ -175,10 +187,11 @@ static void enter_restore_retry(int64_t now, const char *why) {
 static void begin_restore(int64_t now, const char *why) {
     tgc_log('I', "hub.usb", "restoring USB peripheral mode (%s)", why);
     g_udc_bind_tried = 0;
+    g_periph_since = 0;
     usb_hw_state hw;
     int probed = usb_hw_probe(&hw) == 0;
     if (probed && hw.role == TG_HUB_USB_PERIPHERAL) {
-        if (complete_if_udc_ready()) return;
+        if (complete_if_udc_ready(now)) return;
         g_st = USB_ST_RESTORE_WAIT;
         g_switch_deadline = now + USB_SWITCH_MS();
         return;
@@ -191,7 +204,7 @@ static void begin_restore(int64_t now, const char *why) {
         }
     }
     g_st = USB_ST_RESTORE_IDLE;
-    g_step_at = now + IDLE_SETTLE_MS;
+    g_step_at = now + IDLE_SETTLE_MS();
     g_switch_deadline = now + USB_SWITCH_MS();
 }
 
@@ -206,7 +219,7 @@ static int restore_sync(const char *why) {
                 tgc_log('E', "hub.usb", "restore: write idle failed: %s", strerror(errno));
                 return -1;
             }
-            tgc_sleep_ms(IDLE_SETTLE_MS);
+            tgc_sleep_ms(IDLE_SETTLE_MS());
         }
         if (usb_hw_write_otg_action(USB_OTG_ACTION_PERIPHERAL) < 0) {
             tgc_log('E', "hub.usb", "restore: write peripheral failed: %s", strerror(errno));
@@ -224,10 +237,26 @@ static int restore_sync(const char *why) {
         }
     }
     if (!usb_hw_udc_bound()) {
-        if (usb_hw_bind_udc() < 0)
-            tgc_log('E', "hub.usb", "restore: direct UDC bind failed: %s", strerror(errno));
+        int64_t grace_end = tgc_mono_ms() + UDC_GRACE_MS();
+        while (!usb_hw_udc_bound() && tgc_mono_ms() < grace_end) tgc_sleep_ms(50);
+    }
+    if (!usb_hw_udc_bound()) {
         int64_t udc_end = tgc_mono_ms() + UDC_BIND_MS;
-        while (!usb_hw_udc_bound() && tgc_mono_ms() < udc_end) tgc_sleep_ms(50);
+        int bind_tried = 0;
+        while (!usb_hw_udc_bound() && tgc_mono_ms() < udc_end) {
+            if (!bind_tried) {
+                if (usb_hw_bind_udc() < 0) {
+                    if (errno != EBUSY) {
+                        bind_tried = 1;
+                        tgc_log('E', "hub.usb", "restore: direct UDC bind failed: %s", strerror(errno));
+                    }
+                } else {
+                    bind_tried = 1;
+                }
+            }
+            if (usb_hw_udc_bound()) break;
+            tgc_sleep_ms(50);
+        }
         if (!usb_hw_udc_bound()) {
             tgc_log('E', "hub.usb", "restore: gadget UDC remained unbound; keeping recovery marker");
             return -1;
@@ -305,7 +334,7 @@ static int usb_start(const char *who, pid_t pid) {
         return TG_HUB_E_UNAVAILABLE;
     }
     if (hw.pc_configured) {
-        tgc_log('W', "hub.usb", "refused %s (pid %d): PC USB host is connected (android0=CONFIGURED)", who, (int)pid);
+        tgc_log('W', "hub.usb", "refused %s (pid %d): PC USB host attached or gadget state unreadable", who, (int)pid);
         return TG_HUB_E_BUSY;
     }
 
@@ -347,7 +376,7 @@ static int usb_start(const char *who, pid_t pid) {
             return TG_HUB_E_FAILED;
         }
         g_st = USB_ST_TO_HOST_IDLE;
-        g_step_at = now + IDLE_SETTLE_MS;
+        g_step_at = now + IDLE_SETTLE_MS();
         g_switch_deadline = now + USB_SWITCH_MS();
     }
     tgc_log('I', "hub.usb", "lease granted to %s (pid %d): switching USB to host mode (ttl %ld ms)",
@@ -392,6 +421,14 @@ static void usb_tick(int64_t now) {
     switch (g_st) {
     case USB_ST_TO_HOST_IDLE:
         if (now >= g_step_at) {
+            usb_hw_state hw;
+            if (usb_hw_probe(&hw) < 0 || hw.pc_configured) {
+                tgc_log('W', "hub.usb", "aborting USB host switch before host write: PC attached or probe failed");
+                hub_drop_topic(TG_HUB_TOPIC_USB_HOST, TG_HUB_E_BUSY);
+                g_have_last_sample = 0;
+                begin_restore(now, "PC attached before host write");
+                return;
+            }
             if (usb_hw_write_otg_action(USB_OTG_ACTION_HOST) < 0) {
                 tgc_log('E', "hub.usb", "failed to write host action after idle: %s", strerror(errno));
                 hub_drop_topic(TG_HUB_TOPIC_USB_HOST, TG_HUB_E_FAILED);
@@ -449,7 +486,7 @@ static void usb_tick(int64_t now) {
     case USB_ST_RESTORE_WAIT: {
         usb_hw_state hw;
         if (usb_hw_probe(&hw) == 0 && hw.role == TG_HUB_USB_PERIPHERAL) {
-            if (complete_if_udc_ready()) return;
+            if (complete_if_udc_ready(now)) return;
         }
         if (now >= g_switch_deadline) {
             enter_restore_retry(now, "peripheral/UDC settle timeout");

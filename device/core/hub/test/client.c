@@ -155,7 +155,7 @@ int main(int argc, char **argv) {
             if (m.hdr.type == TG_HUB_EVENT) {
                 printf("event %d\n", m.hdr.status);
                 if (m.hdr.status == TG_HUB_E_TIMEOUT || m.hdr.status == TG_HUB_E_FAILED ||
-                    m.hdr.status == TG_HUB_E_UNAVAILABLE) break;
+                    m.hdr.status == TG_HUB_E_UNAVAILABLE || m.hdr.status == TG_HUB_E_BUSY) break;
             } else if (m.hdr.type == TG_HUB_SAMPLE && m.hdr.topic == TG_HUB_TOPIC_USB_HOST) {
                 printf("usb role=%u flags=%u vid=%04x pid=%04x tty=%s\n",
                        m.u.usb.role, m.u.usb.flags, m.u.usb.vid, m.u.usb.pid, m.u.usb.tty);
@@ -181,41 +181,61 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(mode, "usb-backpressure")) {
         int fd = open_or_die(name);
-        if (tg_hub_subscribe(fd, TG_HUB_TOPIC_IMU) != TG_HUB_OK) { printf("imu sub failed\n"); return 1; }
         int st = tg_hub_usb_acquire(fd);
         printf("usb_acquire %d\n", st);
         if (st != TG_HUB_OK) { tg_hub_close(fd); return 1; }
-        /* Let 100 Hz IMU samples fill the hub->client socket buffer (16 KiB). */
-        usleep(350 * 1000);
-        /* Send a request whose reply will hit EAGAIN and occupy pending[0]. */
-        tg_hub_msg req;
-        memset(&req, 0, sizeof req);
-        req.hdr.magic = TG_HUB_MAGIC;
-        req.hdr.version = TG_HUB_VERSION;
-        req.hdr.type = TG_HUB_SUB;
-        req.hdr.topic = 5;
-        req.hdr.seq = 42;
-        if (send(fd, &req, sizeof(tg_hub_hdr), MSG_NOSIGNAL) != (ssize_t)sizeof(tg_hub_hdr)) {
-            printf("send failed\n");
+        /* Flood invalid-topic SUB requests without reading replies so the hub's 16 KiB
+         * SOCK_SEQPACKET send buffer fills deterministically and reply(K) enters pending[0].
+         * That switches the hub to POLLOUT and pauses reading requests K+1..sent. */
+        int sent = 0, eagain_ms = 0;
+        for (int i = 1; i <= 2048; i++) {
+            tg_hub_msg req;
+            memset(&req, 0, sizeof req);
+            req.hdr.magic = TG_HUB_MAGIC;
+            req.hdr.version = TG_HUB_VERSION;
+            req.hdr.type = TG_HUB_SUB;
+            req.hdr.topic = 5;
+            req.hdr.seq = (uint32_t)i;
+            ssize_t w = send(fd, &req, sizeof(tg_hub_hdr), MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (w == (ssize_t)sizeof(tg_hub_hdr)) {
+                sent = i;
+                eagain_ms = 0;
+                continue;
+            }
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (eagain_ms >= 100) break;
+                usleep(2000);
+                eagain_ms += 2;
+                i--;
+                continue;
+            }
+            printf("send failed errno=%d sent=%d\n", errno, sent);
+            tg_hub_close(fd);
             return 1;
         }
-        /* Wait past the short USB lease watchdog so hub_drop_topic() queues TG_HUB_EVENT behind it. */
+        /* Wait past the short USB lease watchdog so hub_drop_topic() queues TG_HUB_EVENT
+         * into pending[1] behind the blocked reply. */
         usleep(500 * 1000);
         tg_hub_msg m;
-        int got_reply = 0, got_event = 0;
-        for (int i = 0; i < 2000 && !(got_reply && got_event); i++) {
-            int r = tg_hub_recv(fd, &m, 500);
+        int got_replies = 0, got_event = 0, ev_st = 0, ev_after_seq = -1, order_ok = 1;
+        for (int i = 0; i < sent + 512 && !(got_replies == sent && got_event); i++) {
+            int r = tg_hub_recv(fd, &m, 1500);
             if (r <= 0) break;
-            if (m.hdr.type == TG_HUB_REPLY && m.hdr.seq == 42) {
-                printf("queued_reply topic=%u status=%d\n", m.hdr.topic, m.hdr.status);
-                got_reply = 1;
+            if (m.hdr.type == TG_HUB_REPLY) {
+                got_replies++;
+                if (m.hdr.seq != (uint32_t)got_replies || m.hdr.topic != 5 || m.hdr.status != TG_HUB_E_TOPIC)
+                    order_ok = 0;
             } else if (m.hdr.type == TG_HUB_EVENT && m.hdr.topic == TG_HUB_TOPIC_USB_HOST) {
-                printf("queued_event topic=%u status=%d\n", m.hdr.topic, m.hdr.status);
-                got_event = 1;
+                got_event++;
+                ev_st = m.hdr.status;
+                ev_after_seq = got_replies;
             }
         }
+        printf("sent=%d replies=%d event_status=%d event_after_seq=%d order_ok=%d\n",
+               sent, got_replies, ev_st, ev_after_seq, order_ok);
         tg_hub_close(fd);
-        return (got_reply && got_event) ? 0 : 1;
+        return (order_ok && sent > 1 && got_replies == sent && got_event == 1 &&
+                ev_st == TG_HUB_E_TIMEOUT && ev_after_seq >= 1 && ev_after_seq < sent) ? 0 : 1;
     }
     return 2;
 }

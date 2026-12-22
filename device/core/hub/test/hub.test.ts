@@ -430,8 +430,8 @@ describe("hub: USB host provider", () => {
     await stopHub(h);
   });
 
-  test("conflicts refused with TG_HUB_E_BUSY: second subscriber and active PC host", async () => {
-    const r = makeRoot();
+  test("conflicts refused with TG_HUB_E_BUSY: second subscriber, connecting/active/unreadable PC gadget, and PC race before host write", async () => {
+    const r = makeRoot({ TG_TEST_USB_IDLE_MS: "250" });
     setUsb(r, { otg_state_str: "peripheral", android0_state: "CONFIGURED", vbus_state: "1" });
     const h = await startHub(r);
 
@@ -440,7 +440,30 @@ describe("hub: USB host provider", () => {
     assert.match(out, /usb_acquire -10 resource busy/);
     assert.deepEqual(usbLog(r), []);
 
-    // 2. Exclusive second subscriber while first holds lease
+    // 2. Connecting PC USB host (android0=CONNECTED)
+    setUsb(r, { android0_state: "CONNECTED" });
+    out = await run(r, "bfconfig", "usb-try");
+    assert.match(out, /usb_acquire -10 resource busy/);
+    assert.deepEqual(usbLog(r), []);
+
+    // 3. Unreadable android0/state (fail-closed)
+    setUsb(r, { android0_state: "DISCONNECTED", fail: "android-err" });
+    out = await run(r, "bfconfig", "usb-try");
+    assert.match(out, /usb_acquire -10 resource busy/);
+    assert.deepEqual(usbLog(r), []);
+
+    // 4. PC connects during idle settle window -> host action (2) is never written, client gets E_BUSY, peripheral restored
+    rmSync(join(r.dir, "usb/fail"), { force: true });
+    setUsb(r, { otg_state_str: "peripheral", android0_state: "DISCONNECTED", vbus_state: "1" });
+    const racer = client(r, "bf-race", "usb-hold");
+    await until(() => usbLog(r).includes("action 0"), 2000, "entered idle settle");
+    setUsb(r, { android0_state: "CONNECTED" });
+    await exited(racer.p);
+    assert.match(racer.out(), /event -10\n/, "aborted before host write with TG_HUB_E_BUSY");
+    assert.ok(!usbLog(r).includes("action 2"), "never wrote host action after PC started connecting");
+    await until(() => usbRole(r) === "peripheral" && !usbMarker(r), 3000, "restored peripheral after abort");
+
+    // 5. Exclusive second subscriber while first holds lease
     setUsb(r, { android0_state: "DISCONNECTED" });
     const holder = client(r, "bf1", "usb-hold");
     await until(() => /usb role=3 /.test(holder.out()), 3000, "bf1 holds host");
@@ -573,15 +596,53 @@ describe("hub: USB host provider", () => {
     await stopHub(h);
   });
 
+  test("UDC grace period avoids competing bind, and udc-busy defers until gadget switch ends", async () => {
+    // Case 1: UDC binds within generous grace period -> bind-udc is never invoked
+    const r1 = makeRoot({ TG_TEST_USB_SWITCH_MS: "800", TG_TEST_USB_RETRY_MS: "100", TG_TEST_USB_UDC_GRACE_MS: "300" });
+    setUsb(r1, { otg_state_str: "peripheral", android0_state: "DISCONNECTED", vbus_state: "1", udc: "f9100000.usb" });
+    const h1 = await startHub(r1);
+    let holder = client(r1, "bf1", "usb-hold");
+    await until(() => usbRole(r1) === "host" && usbMarker(r1), 3000, "host active 1");
+    setUsb(r1, { udc: "" });
+    holder.p.kill("SIGKILL");
+    await exited(holder.p);
+    await until(() => usbRole(r1) === "peripheral", 3000, "peripheral reached");
+    setUsb(r1, { udc: "f9100000.usb" });
+    await until(() => !usbMarker(r1), 3000, "marker cleared via grace period");
+    assert.ok(!usbLog(r1).includes("bind-udc f9100000.usb"), "grace period avoided competing UDC bind");
+    await stopHub(h1);
+
+    // Case 2: usb_hw_bind_udc() returns EBUSY while mode switch runs -> defers, then binds once cleared
+    const r2 = makeRoot({ TG_TEST_USB_SWITCH_MS: "500", TG_TEST_USB_RETRY_MS: "100" });
+    setUsb(r2, { otg_state_str: "peripheral", android0_state: "DISCONNECTED", vbus_state: "1", udc: "f9100000.usb" });
+    const h2 = await startHub(r2);
+    holder = client(r2, "bf2", "usb-hold");
+    await until(() => usbRole(r2) === "host" && usbMarker(r2), 3000, "host active 2");
+    setUsb(r2, { udc: "", fail: "udc-busy" });
+    holder.p.kill("SIGKILL");
+    await exited(holder.p);
+    await until(() => usbLog(r2).includes("bind-udc-busy"), 3000, "deferred on EBUSY");
+    assert.ok(usbMarker(r2), "marker kept while UDC bind is deferred");
+    rmSync(join(r2.dir, "usb/fail"), { force: true });
+    await until(() => !usbMarker(r2) && read(r2, "usb/udc").trim() === "f9100000.usb", 3000, "bound after EBUSY cleared");
+    assert.ok(usbLog(r2).includes("bind-udc f9100000.usb"), "retried direct UDC bind after EBUSY cleared");
+    await stopHub(h2);
+  });
+
   test("backpressured client with pending reply still receives USB revocation TG_HUB_EVENT in order", async () => {
-    const r = makeRoot({ TG_TEST_USB_LEASE_MS: "500" });
+    const r = makeRoot({ TG_TEST_USB_LEASE_MS: "250" });
     setUsb(r, { otg_state_str: "peripheral", android0_state: "DISCONNECTED", vbus_state: "1", udc: "f9100000.usb" });
     const h = await startHub(r);
     const out = await run(r, "bf", "usb-backpressure");
     assert.match(out, /usb_acquire 0\n/);
-    assert.match(out, /queued_reply topic=5 status=-3\n/);
-    assert.match(out, /queued_event topic=2 status=-8\n/);
-    assert.ok(out.indexOf("queued_reply") < out.indexOf("queued_event"), "FIFO order: reply before revocation event");
+    const m = out.match(/sent=(\d+) replies=(\d+) event_status=(-?\d+) event_after_seq=(\d+) order_ok=(\d+)/);
+    assert.ok(m, `unexpected backpressure output: ${out}`);
+    const [, sentS, repliesS, evStS, evAfterS, orderOkS] = m;
+    const sent = Number(sentS), replies = Number(repliesS), evSt = Number(evStS), evAfter = Number(evAfterS);
+    assert.equal(Number(orderOkS), 1, out);
+    assert.equal(replies, sent, out);
+    assert.equal(evSt, -8, "TG_HUB_E_TIMEOUT");
+    assert.ok(evAfter >= 1 && evAfter < sent, `expected revocation while pending_n > 0 paused reads: ${out}`);
     await until(() => usbRole(r) === "peripheral" && !usbMarker(r), 3000, "peripheral restored after revocation");
     await stopHub(h);
   });

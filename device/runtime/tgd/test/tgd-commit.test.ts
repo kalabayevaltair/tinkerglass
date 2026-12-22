@@ -350,6 +350,38 @@ describe("commit", () => {
     assert.equal(rb.current, v1);
   });
 
+  test("rollback succeeds after outgoing hub --usb-restore clears usb_host marker", () => {
+    const r = makeRoot();
+    const v1 = tgd(r, "commit", stage(r, { version: "0.1.0" })).dir;
+    const hubScript = `#!/bin/sh\n[ "$1" = "--usb-restore" ] || exit 2\nrm -f "$TG_ROOT/data/tinkerglass/run/hub/usb_host"\nexit 0\n`;
+    tgd(r, "commit", stage(r, { version: "0.2.0", hub: hubScript }));
+    const marker = join(r.dir, "data/tinkerglass/run/hub/usb_host");
+    mkdirSync(dirname(marker), { recursive: true });
+    writeFileSync(marker, "client=bf pid=1\n");
+    const rb = tgd(r, "rollback");
+    assert.equal(rb.ok, true, rb.error);
+    assert.equal(rb.current, v1);
+    assert.ok(!existsSync(marker), "usb_host marker cleared before swapping current");
+    assert.ok(vendorRo(r));
+  });
+
+  test("rollback refuses to swap to an earlier SDK version while usb_host marker remains unresolved", () => {
+    const r = makeRoot();
+    const v1 = tgd(r, "commit", stage(r, { version: "0.1.0" })).dir;
+    const failingHub = `#!/bin/sh\nexit 1\n`;
+    const v2 = tgd(r, "commit", stage(r, { version: "0.2.0", hub: failingHub })).dir;
+    const marker = join(r.dir, "data/tinkerglass/run/hub/usb_host");
+    mkdirSync(dirname(marker), { recursive: true });
+    writeFileSync(marker, "client=bf pid=1\n");
+    const rb = tgd(r, "rollback");
+    assert.equal(rb.ok, false);
+    assert.match(String(rb.error), /USB peripheral recovery incomplete/);
+    assert.equal(readlinkSync(join(r.dir, "vendor/tinkerglass/current")), v2);
+    assert.ok(existsSync(marker), "usb_host marker retained on failed recovery");
+    assert.notEqual(readlinkSync(join(r.dir, "vendor/tinkerglass/current")), v1);
+    assert.ok(vendorRo(r));
+  });
+
   test("a revert publishes the target's boot rc, or removes it and disarms when the target has none", () => {
     const r = makeRoot();
     const rc = join(r.dir, "vendor/tinkerglass/boot.rc");

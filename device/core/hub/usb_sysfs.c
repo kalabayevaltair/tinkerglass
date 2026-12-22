@@ -10,11 +10,30 @@
  * NEVER touches f9000000.usb (internal Sparrow2 O4 radio xHCI host on buses 1 and 2).
  */
 #ifndef TG_HOST
+#include <errno.h>
+#include "usb_backend.h"
+#ifdef TG_FLAT
+
+int usb_hw_probe(usb_hw_state *out) {
+    (void)out;
+    errno = ENODEV;
+    return -1;
+}
+int usb_hw_write_otg_action(int action) {
+    (void)action;
+    errno = ENODEV;
+    return -1;
+}
+int usb_hw_udc_bound(void) { return 0; }
+int usb_hw_bind_udc(void) {
+    errno = ENODEV;
+    return -1;
+}
+#else
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include <dirent.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,7 +43,6 @@
 #include <unistd.h>
 
 #include "tgc.h"
-#include "usb_backend.h"
 
 #define EXTERNAL_UDC_DEFAULT "f9100000.usb"
 
@@ -100,7 +118,9 @@ int usb_hw_probe(usb_hw_state *out) {
     }
     if (tgc_read(TG_PATH_USB_ANDROID_STATE, b, sizeof b) > 0) {
         trim_nl(b);
-        out->pc_configured = !strcmp(b, "CONFIGURED");
+        out->pc_configured = strcmp(b, "DISCONNECTED") != 0;
+    } else if (out->role != TG_HUB_USB_HOST) {
+        out->pc_configured = 1; /* fail closed: never switch away from an unreadable gadget state */
     }
     if (out->role == TG_HUB_USB_HOST) scan_external_bus(out);
     return 0;
@@ -132,6 +152,21 @@ int usb_hw_udc_bound(void) {
 }
 
 int usb_hw_bind_udc(void) {
+    char svc[PROP_VALUE_MAX] = "", cfg[PROP_VALUE_MAX] = "";
+    __system_property_get("init.svc.tinkerglass_usbswitch", svc);
+    trim_nl(svc);
+    if (!strcmp(svc, "running")) {
+        tgc_log('I', "hub.usb", "deferring UDC bind: tinkerglass_usbswitch is running");
+        errno = EBUSY;
+        return -1;
+    }
+    __system_property_get("sys.usb.config", cfg);
+    trim_nl(cfg);
+    if (!cfg[0] || !strcmp(cfg, "none")) {
+        tgc_log('I', "hub.usb", "deferring UDC bind: gadget config transition in progress (sys.usb.config='%s')", cfg);
+        errno = EBUSY;
+        return -1;
+    }
     char ctrl[PROP_VALUE_MAX] = "";
     __system_property_get("sys.usb.controller", ctrl);
     trim_nl(ctrl);
@@ -151,4 +186,5 @@ int usb_hw_bind_udc(void) {
     }
     return 0;
 }
+#endif /* !TG_FLAT */
 #endif /* !TG_HOST */

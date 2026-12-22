@@ -28,7 +28,7 @@
 typedef struct usb_hw_state {
     uint32_t role;          /* TG_HUB_USB_IDLE / PERIPHERAL / HOST / UNKNOWN */
     int vbus;               /* 1 if vbus_state == 1 */
-    int pc_configured;      /* 1 if android0/state == CONFIGURED */
+    int pc_configured;      /* 1 if PC gadget is active/connecting (android0/state != DISCONNECTED) or unreadable outside host mode */
     int dev_attached;       /* 1 if an external USB device exists on bus 3/4 */
     uint16_t vid;           /* external device idVendor (0 if none) */
     uint16_t pid;           /* external device idProduct (0 if none) */
