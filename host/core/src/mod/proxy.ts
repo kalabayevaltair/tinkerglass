@@ -1,11 +1,11 @@
 import { device } from "../contract.ts";
 import { boundedBody, type GitHubRelease } from "../github-mod.ts";
-import { supportsFirmware, validateManifest, type Manifest } from "./manifest.ts";
+import { supportsFirmware, supportsPlatform, validateManifest, type Manifest } from "./manifest.ts";
 import { verifyModReleaseIdentity } from "./identity.ts";
 import { parseAttestationBundle, type SigstoreBundle } from "./attestation.ts";
 import { assessTrust, isTrusted, NO_TRUST, untrustedError, UntrustedModError, type ModTrust } from "./trust.ts";
 import { modSource, sameModSource, type ModSource } from "./source.ts";
-import { IncompatibleModSdkError } from "./release.ts";
+import { IncompatibleModError } from "./release.ts";
 import { satisfies } from "semver";
 
 export interface KnownMod {
@@ -23,6 +23,14 @@ export interface KnownMod {
   /** cached attestation bundles for this archive; not a verification result */
   attestations: number;
   yanked?: string;
+}
+
+/** The manifest as this host reads it; null when this host's schema rejects it (another release format). */
+function hostManifest(value: unknown): Extract<Manifest, { schema: 3 }> | null {
+  try {
+    const manifest = validateManifest(value, "mod proxy manifest");
+    return manifest.schema === 3 ? manifest : null;
+  } catch { return null; }
 }
 
 export interface ModVariantSelection {
@@ -124,25 +132,27 @@ export async function listKnownMods(proxy: string, allReleases = false): Promise
       const mods = Object.entries(release.mods).map(([id, variants]) => {
         if (!/^[a-z][a-z0-9_]{1,31}$/.test(id) || !Array.isArray(variants))
           throw new Error("invalid mod proxy release listing");
-        return [id, variants.map((variant: unknown) => {
+        return [id, variants.flatMap((variant: unknown) => {
           if (!record(variant) || !validCount(variant.assetId) || variant.assetId === 0 ||
               typeof variant.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(variant.sha256) ||
               !validCount(variant.size) || !("manifest" in variant) ||
               (variant.yanked !== undefined && typeof variant.yanked !== "string"))
             throw new Error("invalid mod proxy variant listing");
-          const manifest = validateManifest(variant.manifest, "mod proxy release listing");
-          if (manifest.schema !== 3 || manifest.id !== id ||
+          const manifest = hostManifest(variant.manifest);
+          // a release format this host does not know (older or newer) is not offered
+          if (!manifest) return [];
+          if (manifest.id !== id ||
               (manifest.description !== undefined && typeof manifest.description !== "string") ||
               (manifest.license !== undefined && typeof manifest.license !== "string"))
             throw new Error("invalid mod proxy release listing");
-          return {
+          return [{
             id, source, tag, sha256: variant.sha256, manifest, version: manifest.version,
             name: manifest.name, summary: manifest.summary,
             ...(variant.yanked !== undefined ? { yanked: variant.yanked } : {}),
-          };
+          }];
         })] as const;
       });
-      return { tag, mods };
+      return { tag, mods: mods.filter(([, variants]) => variants.length) };
     });
     return { source, releases };
   });
@@ -276,24 +286,44 @@ export async function downloadProxiedMod(proxy: string, input: ModSource, tag?: 
       return { id, sha256: variant.sha256, yanked: variant.yanked, manifest: variant.manifest };
     });
   });
+  const manifestOf = (candidate: (typeof candidates)[number]) => {
+    const manifest = validateManifest(candidate.manifest, "mod proxy variant");
+    if (manifest.schema !== 3 || manifest.id !== candidate.id)
+      throw new Error("invalid mod proxy variant manifest");
+    return manifest;
+  };
+  // a release has an archive for each goggles model: take the connected goggles', also when their firmware is unknown
+  const forPlatform = (list: typeof candidates) => {
+    if (list.length < 2 || !options.compatibility) return list;
+    const { platform } = options.compatibility;
+    return list.filter((candidate) => supportsPlatform(manifestOf(candidate), platform));
+  };
   let eligible = candidates;
   if (!options.sha256 && options.modId) {
-    eligible = candidates.filter((candidate) => {
+    // not an incompatible variant (which an update skips): a release without the ID changed it
+    if (!candidates.some((candidate) => candidate.id === options.modId))
+      throw new Error(`the release has no mod ${options.modId}; if its mod ID changed, select it explicitly`);
+    eligible = forPlatform(candidates.filter((candidate) => {
       if (candidate.id !== options.modId || candidate.yanked !== undefined) return false;
       if (!options.compatibility) return true;
-      const manifest = validateManifest(candidate.manifest, "mod proxy variant");
-      if (manifest.schema !== 3 || manifest.id !== candidate.id)
-        throw new Error("invalid mod proxy variant manifest");
+      const manifest = hostManifest(candidate.manifest);
+      if (!manifest) return false;
+      if (manifest.id !== candidate.id) throw new Error("invalid mod proxy variant manifest");
       const { platform, firmware, sdk } = options.compatibility;
       return satisfies(sdk, manifest.sdk) && (firmware === null || supportsFirmware(manifest, platform, firmware));
-    });
-    if (!eligible.length) throw new Error(`no compatible non-yanked variant for ${options.modId}`);
+    }));
+    if (!eligible.length) throw new IncompatibleModError(`no compatible non-yanked variant for ${options.modId}`);
     if (eligible.length > 1 && (!options.compatibility || options.compatibility.firmware === null))
       throw new Error(`multiple variants for ${options.modId}; select a variant explicitly`);
   }
+  const single = () => {
+    const fitting = candidates.length > 1 && options.compatibility
+      ? forPlatform(candidates.filter((candidate) => candidate.yanked === undefined)) : candidates;
+    return fitting.length === 1 ? fitting : [];
+  };
   const selected = options.sha256
     ? candidates.filter((candidate) => candidate.sha256 === options.sha256 && (!options.modId || candidate.id === options.modId))
-    : options.modId ? eligible : candidates.length === 1 ? candidates : [];
+    : options.modId ? eligible : single();
   if (!selected.length) {
     if (!candidates.length) throw new Error("mod proxy release contains no mods");
     throw new Error(options.modId || options.sha256
@@ -303,15 +333,15 @@ export async function downloadProxiedMod(proxy: string, input: ModSource, tag?: 
   const installed = options.installed?.tag === selectedTag
     ? selected.find((candidate) => candidate.sha256 === options.installed?.sha256) : undefined;
   const ordered = installed ? [installed, ...selected.filter((candidate) => candidate !== installed)] : selected;
-  const rejected: string[] = [];
+  const rejected: { sha256: string; error: Error }[] = [];
   let usable: GitHubRelease | undefined;
   for (const candidate of ordered) {
     let result: GitHubRelease;
     try { result = await downloadCandidate(candidate); }
     catch (error) {
-      if (!(error instanceof IncompatibleModSdkError) && !(error instanceof UntrustedModError)) throw error;
+      if (!(error instanceof IncompatibleModError) && !(error instanceof UntrustedModError)) throw error;
       if (ordered.length === 1) throw error;
-      rejected.push(`${candidate.sha256}: ${error.message}`);
+      rejected.push({ sha256: candidate.sha256, error });
       continue;
     }
     if (candidate === installed) return result;
@@ -319,7 +349,8 @@ export async function downloadProxiedMod(proxy: string, input: ModSource, tag?: 
     usable = result;
   }
   if (usable) return usable;
-  throw new Error(`no usable variant for ${options.modId}: ${rejected.join("; ")}`);
+  const reasons = `no usable variant for ${options.modId}: ${rejected.map(({ sha256, error }) => `${sha256}: ${error.message}`).join("; ")}`;
+  throw rejected.every(({ error }) => error instanceof IncompatibleModError) ? new IncompatibleModError(reasons) : new Error(reasons);
 
   async function downloadCandidate(selected: (typeof candidates)[number]): Promise<GitHubRelease> {
     const response = await request(`${base}${path}/-/releases/${encodeURIComponent(selectedTag)}/mods/${encodeURIComponent(selected.id)}/variants/${selected.sha256}/archive`);

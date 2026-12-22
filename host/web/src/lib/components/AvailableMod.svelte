@@ -1,15 +1,16 @@
 <script lang="ts">
-  import type { Snippet } from "svelte";
+  import { tick, type Snippet } from "svelte";
   import type { Manifest } from "#core/mod/manifest.ts";
   import AuthorLinks from "./AuthorLinks.svelte";
   import type { ModSource } from "#core/mod/source.ts";
-  import type { ModTrust } from "#core/mod/trust.ts";
+  import { isTrusted, type ModTrust } from "#core/mod/trust.ts";
   import type { VersionOption } from "#web/mod-catalog.ts";
-  import Icon, { type IconName } from "./Icon.svelte";
+  import Icon from "./Icon.svelte";
+  import { modIcon } from "#web/mod-icons.ts";
   import ModFacts from "./ModFacts.svelte";
   import VersionSelect from "./VersionSelect.svelte";
 
-  let { id, manifest, version, source, tag, versions = [], versionValue = "", onversion, stars = null, downloads = null, attestations = null, trust, migration, yanked, update, local = false, selected = false, disabled = false, onselect, detailHref, children }: {
+  let { id, manifest, version, source, tag, versions = [], versionValue = "", onversion, repositories = [], repository = "", onrepository, stars = null, downloads = null, attestations = null, trust, origin, replaces, migration, yanked, update, local = false, selected = false, disabled = false, onselect, detailHref, children }: {
     id: string;
     manifest?: Manifest;
     version?: string;
@@ -17,13 +18,21 @@
     tag?: string;
     versions?: VersionOption[];
     versionValue?: string;
+    /** every repository that lists this mod; offered only when there is more than one */
+    repositories?: VersionOption[];
+    repository?: string;
+    onrepository?: (url: string) => void;
     onversion?: (variant: string) => void;
     stars?: number | null;
     downloads?: number | null;
     attestations?: number | null;
     trust?: ModTrust;
+    /** the repository's owner, when the name alone could mislead (sourceLabel) */
+    origin?: string;
+    /** the owner of the repository of an installed mod with this ID that installing this replaces */
+    replaces?: string;
     /** an install from before the marketplace or local build: what happens to it */
-    migration?: "migrate" | "remove" | "unlisted" | "local-untrusted";
+    migration?: "migrate" | "remove" | "unlisted" | "local-untrusted" | "incompatible";
     yanked?: string;
     /** a newer release of this installed mod: its version, and whether it is chosen */
     update?: { version: string; chosen: boolean };
@@ -35,7 +44,7 @@
     children?: Snippet;
   } = $props();
 
-  const icon = $derived<IconName>(id === "pcdisplay" ? "monitor" : id === "background" ? "image" : id === "sounds" ? "bolt" : "puzzle");
+  const icon = $derived(modIcon(id));
   const name = $derived(manifest?.name ?? id);
 </script>
 
@@ -45,11 +54,13 @@
     <div class="heading">
       <h3>{#if detailHref}<a href={detailHref} target={onselect ? "_blank" : undefined}
         rel={onselect ? "noopener" : undefined} aria-label={onselect ? `${name} details (opens in a new tab)` : undefined}>{name}</a>{:else}{name}{/if}</h3>
+      {#if origin}<p class="origin" class:untrusted={!!trust && !isTrusted(trust)}>from {#if source}<a href={source.url} title={source.url}
+        target={onselect ? "_blank" : undefined} rel={onselect ? "noopener" : undefined}>{origin}</a>{:else}<strong>{origin}</strong>{/if}</p>{/if}
       {#if manifest?.authors?.length}<p class="byline">by <AuthorLinks authors={manifest.authors} /></p>{/if}
     </div>
     {#if onselect}
       <label class="select">
-        <input type="checkbox" checked={selected} onchange={onselect} disabled={disabled || (yanked !== undefined && !selected)}
+        <input type="checkbox" checked={selected} onchange={(event) => { const box = event.currentTarget; onselect(); void tick().then(() => { box.checked = selected; }); }} disabled={disabled || (yanked !== undefined && !selected)}
           aria-label={`Select ${local ? "local" : "remote"} ${name}${manifest ? "" : ` (${id})`}`} />
       </label>
     {/if}
@@ -58,6 +69,7 @@
   {#if manifest}
     <p class="summary">{manifest.summary}</p>
     <div class="meta">
+    {#if repositories.length > 1}<VersionSelect label="Repository" name="repository" options={repositories} value={repository} onchange={onrepository} {disabled} />{/if}
     <VersionSelect options={versions} value={versionValue} onchange={onversion} {disabled}>
       {#snippet note()}{#if update}<span class="badge">{update.chosen ? `updating to ${update.version}` : `${update.version} available`}</span>{/if}{/snippet}
     </VersionSelect>
@@ -74,7 +86,15 @@
       {migration === "migrate" ? "Will be migrated to this marketplace release"
         : migration === "remove" ? "Will be removed"
         : migration === "local-untrusted" ? "Installed locally — select a marketplace release to replace it, or uncheck to remove it"
+        : migration === "incompatible" ? "Built for another tinkerglass version and not in the marketplace: it will be removed"
         : "Not in the marketplace: unselect it to remove it"}
+    </p>
+  {/if}
+
+  {#if replaces}
+    <p class="migration warn" role="note">
+      <Icon name="alert" size={14} />
+      Same mod ID as the installed one from {replaces}: installing this replaces it
     </p>
   {/if}
 
@@ -88,9 +108,9 @@
     border: 1px solid var(--line); border-radius: var(--r); background: var(--surface); box-shadow: var(--shadow);
     overflow-wrap: anywhere; transition: border-color 0.15s, box-shadow 0.15s; }
   .available:hover { border-color: var(--line-strong); }
-  .badge { padding: 1px 6px; line-height: 1.2; border-radius: 5px; background: #f28c28; color: #1f1100; font-size: 11px; font-weight: 700; }
+  .badge { padding: 1px 6px; line-height: 1.2; border-radius: 5px; background: var(--update); color: var(--update-ink); font-size: 11px; font-weight: 700; }
   .available.selected { border-color: color-mix(in srgb, var(--accent) 70%, var(--line)); }
-  .available.update { border-color: color-mix(in srgb, #f28c28 70%, var(--line)); background: color-mix(in srgb, #f28c28 7%, var(--surface)); }
+  .available.update { border-color: color-mix(in srgb, var(--update) 70%, var(--line)); background: color-mix(in srgb, var(--update) 7%, var(--surface)); }
   .top { display: flex; align-items: flex-start; gap: 12px; }
   .mod-icon { display: grid; place-items: center; flex: none; width: 42px; height: 42px; border-radius: 12px;
     color: var(--accent); background: var(--accent-soft); }
@@ -114,6 +134,10 @@
   h3 a:hover { color: var(--accent); text-decoration: underline; }
   .summary { color: var(--muted); line-height: 1.5; }
   .byline { color: var(--muted); font-size: 13px; }
+  .origin { color: var(--muted); font-size: 13px; }
+  .origin.untrusted { color: var(--bad); }
+  .origin a, .origin strong { color: inherit; font-weight: 600; text-decoration: none; }
+  .origin a:hover { text-decoration: underline; }
   .meta { display: grid; gap: 14px; margin-top: auto; }
   .facts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   .fact { padding: 4px 9px; border-radius: 6px; background: var(--surface-2); color: var(--muted); font-size: 12px; font-weight: 600; }

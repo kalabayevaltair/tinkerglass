@@ -47,7 +47,7 @@ export interface BuildUnit {
   libs?: string[];        // -l<lib>
   cflags?: string[];
   include?: string[];     // -I directories relative to the mod directory
-  use?: ("ui" | "nanopb" | "usbvideo")[];   // SDK libraries compiled in (device/lib/<name>)
+  use?: ("ui" | "nanopb")[];   // SDK libraries compiled in (device/lib/<name>)
 }
 
 /** Code for another processor of the goggles (the radio's Cortex-M7): one C file, linked at fixed
@@ -56,6 +56,8 @@ export interface ImageUnit {
   src: string;            // relative to the mod directory
   ld: string;             // linker script
   max: number;            // bytes
+  cflags?: string[];      // extra compiler flags for this image
+  ldflags?: string[];     // extra linker flags for this image
 }
 
 export interface BuildProto {
@@ -88,7 +90,7 @@ export interface PageDecl {
 }
 
 /** SDK libraries a program can use (device/lib/<name>). */
-export const SDK_LIBS = ["ui", "nanopb", "usbvideo"] as const;
+export const SDK_LIBS = ["ui", "nanopb"] as const;
 
 export interface ModAuthor {
   name: string;
@@ -151,6 +153,10 @@ export function validateManifest(m: unknown, where = "mod.json"): Manifest {
   const fail = (msg: string): never => { throw new Error(`${where}: ${msg}`); };
   validateModSchema(m, where);
   const x = m;
+  // installed as manifests/<id>.json and sent whole in one control-link answer (get_manifest)
+  const size = new TextEncoder().encode(JSON.stringify(x)).length;
+  if (size > device.limits.mod_manifest_max)
+    fail(`${size} bytes as compact JSON, more than the ${device.limits.mod_manifest_max} the goggles keep (limits.mod_manifest_max)`);
   const imagePaths = new Set<string>();
   for (const path of x.images ?? []) {
     if (imagePaths.has(path)) fail(`images: duplicate path ${JSON.stringify(path)}`);
@@ -269,10 +275,17 @@ export const isCore = (id: string) => id.startsWith("core.");
 export const modMaturity = (manifest: Manifest): ModMaturity =>
   manifest.schema === 3 ? manifest.maturity ?? "stable" : manifest.experimental ? "alpha" : "stable";
 /** "01.00.1600" → "1.0.1600": firmware versions carry leading zeros SemVer forbids. */
-const firmwareSemver = (version: string) => version.split(".").map((part) => String(Number(part))).join(".");
+function firmwareSemver(version: string): string {
+  // Number() also accepts empty components, exponents and hex. Never turn those
+  // into a compatibility match, even for a mod that declares a wildcard.
+  if (!/^\d+\.\d+\.\d+$/.test(version)) return "";
+  return version.split(".").map((part) => part.replace(/^0+(?=\d)/, "")).join(".");
+}
+export const supportsPlatform = (manifest: Manifest, platform: string): boolean =>
+  manifest.schema === 3 ? Object.hasOwn(manifest.platforms, platform) : true;
 export const supportsFirmware = (manifest: Manifest, platform: string, version: string): boolean =>
   manifest.schema === 3
-    ? Object.hasOwn(manifest.platforms, platform) && satisfies(firmwareSemver(version), manifest.platforms[platform])
+    ? supportsPlatform(manifest, platform) && satisfies(firmwareSemver(version), manifest.platforms[platform])
     : !manifest.firmware || manifest.firmware.includes(version);
 export const isAlpha = (manifest: Manifest) => modMaturity(manifest) === "alpha";
 export const isExperimental = (manifest: Manifest) => ["alpha", "beta"].includes(modMaturity(manifest));
@@ -302,14 +315,63 @@ export function needsReload(m: Manifest, keys: string[]): boolean {
   return keys.some((k) => !m.config?.[k]?.live);
 }
 
-/** The keys of values to hide unless the user asks for secrets. The values come from the installed
- *  version, which this manifest (the local checkout's) may not match and the goggles do not describe:
- *  only a key this manifest declares, and not as secret, is shown. */
-export function hiddenSettings(m: Manifest | undefined, values: Record<string, unknown>): string[] {
+/** The keys of values to hide unless the user asks for secrets: only a key `m` declares, and not as
+ *  secret, is shown. `m` is the installed version's schema, or a local checkout's manifest, which
+ *  may not match the installed version. */
+export function hiddenSettings(m: { config?: Record<string, { secret?: boolean }> } | undefined, values: Record<string, unknown>): string[] {
   return Object.keys(values).filter((k) => {
     const f = m?.config && Object.hasOwn(m.config, k) ? m.config[k] : undefined;
     return !f || f.secret === true;
   });
+}
+
+/** What a setting's values must satisfy, as a settings file (plan.ts settingsText) describes them. */
+export interface SettingRule {
+  type: string;
+  options?: string[];
+  min?: number;
+  max?: number;
+  step?: number;
+}
+
+export type SettingCheck =
+  | { ok: true; value: string }
+  | { ok: false; reason: string; allowed: { values: string[] } | { options: string[] } | { min?: number; max?: number; step: number } };
+
+const BOOL_ON = ["1", "true", "on"], BOOL_OFF = ["0", "false", "off"];
+
+// in BigInt: n - base can pass 2^53 and round even when both are safe integers
+const onStep = (n: number, base: number, step: number) =>
+  Number.isInteger(base) && Number.isInteger(step) && (BigInt(n) - BigInt(base)) % BigInt(step) === 0n;
+
+/** Whether the goggles take `raw` as it is, and the form they store. The rules are tgc_cfg_normalize's
+ *  (device/runtime/common/tgc.c), except that a value it would replace by the default or clamp, and an
+ *  int off its step, is refused; device/runtime/common/test/cfg-normalize.test.ts compares the two. */
+export function checkSettingValue(f: SettingRule, raw: string): SettingCheck {
+  if (f.type === "bool") {
+    if (BOOL_ON.includes(raw)) return { ok: true, value: "1" };
+    if (BOOL_OFF.includes(raw)) return { ok: true, value: "0" };
+    const values = [...BOOL_ON, ...BOOL_OFF];
+    return { ok: false, reason: `is not one of ${values.join(", ")}`, allowed: { values } };
+  }
+  if (f.type === "enum") {
+    const options = f.options ?? [];
+    if (options.includes(raw)) return { ok: true, value: raw };
+    return { ok: false, reason: `is not one of ${options.join(", ")}`, allowed: { options } };
+  }
+  if (f.type !== "int") return { ok: true, value: raw };
+  const { min, max } = f;
+  const step = f.step !== undefined && f.step > 0 ? f.step : 1;
+  const allowed = { min, max, step };
+  const bounded = min !== undefined && max !== undefined;
+  const bounds = bounded ? `${min} to ${max}` : "any";
+  const range = step === 1 ? bounds : `${bounds} in steps of ${step}`;
+  // strtol's syntax: leading white space, a sign, decimal digits, nothing after
+  const n = /^[ \t\n\v\f\r]*[+-]?[0-9]+$/.test(raw) ? Number(raw) : NaN;
+  if (!Number.isSafeInteger(n)) return { ok: false, reason: `is not a whole number (${range})`, allowed };
+  if (bounded && (n < min || n > max)) return { ok: false, reason: `is out of range (${range})`, allowed };
+  if (!onStep(n, min ?? 0, step)) return { ok: false, reason: `is not on the step (${range})`, allowed };
+  return { ok: true, value: String(n) };
 }
 
 /** Whether a setting applies: every setting its `when` names holds one of the listed values

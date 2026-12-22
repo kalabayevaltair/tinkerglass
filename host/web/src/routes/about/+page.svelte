@@ -7,7 +7,7 @@
 <section class="wrap stack page">
   <h1>About</h1>
   <p>
-    tinkerglass is a mod platform for the DJI Goggles 3: it installs small modules next to the stock
+    tinkerglass is a mod platform for the DJI Goggles 3 (and, experimentally, the Goggles N3): it installs small modules next to the stock
     software, starts them, and gives the goggles back their stock state when asked.
   </p>
 

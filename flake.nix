@@ -52,7 +52,7 @@
             TG_PYTHON = "${python}/bin/python3";
             pnpm_config_pm_on_fail = "ignore";
             shellHook = ''
-              echo "tinkerglass: pnpm install; ./tg doctor"
+              echo "tinkerglass: pnpm install; pnpm tg doctor"
             '';
           } // pkgs.lib.optionalAttrs (hasNdk system) {
             ANDROID_NDK_HOME = ndkPath pkgs;
@@ -83,7 +83,7 @@
             pname = "tinkerglass-bundle";
             buildPhase = ''
               runHook preBuild
-              ./tg dev build --core-only
+              pnpm tg dev build --core-only
               runHook postBuild
             '';
             installPhase = ''
@@ -99,7 +99,7 @@
               runHook preBuild
               cp ${bundle}/tinkerglass-${version}.zip bundle.zip
               chmod u+w bundle.zip
-              ./tg web --build --bundle=bundle.zip
+              pnpm tg web --build --bundle=bundle.zip
               runHook postBuild
             '';
             installPhase = ''

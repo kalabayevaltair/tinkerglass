@@ -1,18 +1,17 @@
 // stream.ts — PC Display from the browser: a low-latency stream to the goggles over USB.
 //
-//   getDisplayMedia → (MediaStreamTrackProcessor) VideoFrame → [GPU canvas: 16:9 + black bars]
+//   screen capture (made by the app: the panel's sandbox can't) → VideoFrame → [GPU canvas: 16:9 + black bars]
 //   → WebCodecs VideoEncoder (H.264/H.265, realtime; ./encoder.ts picks the configuration)
-//   → Annex-B → bridge protocol (./wire.ts) on the goggles' USB video interface
+//   → Annex-B → bridge protocol (./wire.ts) on a link stream to the bridge
 //   → pcdisplay_bridge → VC8000D hardware decode → zero-copy scan-out on the display's VIDEO0 plane.
 //
-// No ADB: the bridge is started through the control link (control 0, the web app's interface:
-// a Launch that core.link turns into the menu's launch request, so the bridge runs as from the
-// goggles' menu), then the stream uses the video interface (WebUSB claims per interface, so the
-// web app's ADB connection is not touched).
+// The bridge is started through the control link (a Launch that core.link turns into the menu's
+// launch request, so the bridge runs as from the goggles' menu), then the panel opens the
+// bridge's stream (the panel API's `stream`: on the web app's connection, USB or ADB).
 //
 // The protocol is eyepiece-pc's (protobuf, version 4): the bridge sends Info, the panel answers
 // with one Configure (codec, mono layout) and starts sending video once that is acknowledged.
-import type { PanelClient } from "#tg/panel";
+import type { PanelCapture, PanelClient } from "#tg/panel";
 import { describe, pairName, refusal, select, type AccelPref, type Candidate, type CodecPref, type Probe, type Selection, type Want } from "./encoder.ts";
 import { CODEC, CONFIGURE, CONTROL, EP_VERSION, RecordReader, decode, encode, type Incoming } from "./wire.ts";
 import { StreamWriter } from "./writer.ts";
@@ -23,7 +22,7 @@ export const W = 1920, H = 1080;
 
 export interface StreamOptions {
   client: PanelClient;
-  media: MediaStream;
+  capture: PanelCapture;    // from client.capture.start(); the stream owns it from here
   signal?: AbortSignal;
   fps: number;              // 60 / 100 (panel runs at 100 Hz)
   bitrate: number;          // bit/s
@@ -176,27 +175,28 @@ export async function startStream(o: StreamOptions): Promise<StreamHandle> {
   o.onEncoder?.(actual);
 
   // ---- capture (user picks screen/window) ----
-  const media = o.media;
-  const track = media.getVideoTracks()[0];
-  try { (track as MediaStreamTrack & { contentHint: string }).contentHint = "motion"; } catch { /* ignore */ }
-  const trackFps = () => track.getSettings().frameRate ?? null;
+  const capture = o.capture;
+  const releaseCapture = () => capture.stop().catch((e: Error) => say("capture: could not stop sharing: " + e.message));
+  const trackFps = () => capture.frameRate;
+  // frame timestamps are on the app page's clock; the capture → send time needs them on this one
+  const originShiftUs = capture.timeOrigin === null ? null : (capture.timeOrigin - performance.timeOrigin) * 1000;
   // Chromium sends a captured frame only when the screen changed, so the capture rate is at most
   // the shared screen's refresh rate (a 60 Hz monitor gives 60 fps in the 100 fps mode)
   say(`capture: track frame rate ${trackFps() ?? "?"} (asked for ${fps})`);
 
   // ---- bridge on the goggles ----
-  // A session bridge (-1: exits with this stream) through the control link; a running bridge
-  // hands over through its lock. The answer comes once it serves the video interface.
-  const video = o.client.video;
+  // A session bridge (-1: exits with this stream) through the control link, replacing a running
+  // one. The answer comes once it listens for the stream.
+  const video = o.client.stream;
   let videoOpened = false;
   try {
-    await o.client.launch(0, ["-1"]);
+    const { pid } = await o.client.launch(0, ["-1"]);
     o.signal?.throwIfAborted();
-    await video.open();
+    await video.open({ pid });
     videoOpened = true;
     o.signal?.throwIfAborted();
   } catch (e) {
-    media.getTracks().forEach(t => t.stop());
+    await releaseCapture();
     try { encoder.close(); } catch { /* ignore */ }
     if (videoOpened) await video.close();
     throw e;
@@ -264,7 +264,7 @@ export async function startStream(o: StreamOptions): Promise<StreamHandle> {
   const abandon = async (why: string) => {            // before the stats exist
     running = false;
     clearInterval(ping);
-    media.getTracks().forEach(t => t.stop());
+    await releaseCapture();
     try { encoder.close(); } catch { /* ignore */ }
     writer.close();
     await video.close();
@@ -297,8 +297,8 @@ export async function startStream(o: StreamOptions): Promise<StreamHandle> {
     const tIn = capTs.get(chunk.timestamp);
     capTs.delete(chunk.timestamp);
     if (tIn !== undefined) st.enc.push((t - tIn) / 1000);
-    // capture → send, if the frame timestamp is on the performance.now() clock (Chromium: yes)
-    const age = t - chunk.timestamp;
+    // capture → send, if the app's clock is known (Chromium stamps frames with performance.now())
+    const age = originShiftUs === null ? NaN : t - (chunk.timestamp + originShiftUs);
     if (age > 0 && age < 500_000) st.cap.push(age / 1000);
     if (writer.needsKeyframe && chunk.type !== "key") { st.encDropped++; return; }
     const au = new Uint8Array(chunk.byteLength);
@@ -337,26 +337,14 @@ export async function startStream(o: StreamOptions): Promise<StreamHandle> {
     frame.close();
   };
 
-  const MSTP = (window as unknown as { MediaStreamTrackProcessor?: new (o: { track: MediaStreamTrack }) => { readable: ReadableStream<VideoFrame> } }).MediaStreamTrackProcessor;
-  if (MSTP) {
-    const r = new MSTP({ track }).readable.getReader();
-    readerAbort = () => { void r.cancel(); };
-    (async () => {
-      try { for (;;) { const { value, done } = await r.read(); if (done) break; encodeFrame(value); } } catch { /* stopped */ }
-    })();
-  } else {
-    // without MediaStreamTrackProcessor: one frame per repaint of a video element, so at most
-    // this PC's display refresh rate
-    say("capture: no MediaStreamTrackProcessor in this browser, frames are taken at the page's refresh rate");
-    const v = document.createElement("video");
-    v.srcObject = media; v.muted = true;
-    try { await v.play(); }
-    catch (error) { await stop("capture playback failed"); throw error; }
-    if (!running) throw new Error("panel closed");
-    const cb = () => { if (!running) return; encodeFrame(new VideoFrame(v, { timestamp: nowUs() })); v.requestVideoFrameCallback(cb); };
-    v.requestVideoFrameCallback(cb);
-  }
-  track.addEventListener("ended", () => stop("screen share ended"));
+  const reader = capture.frames.getReader();
+  readerAbort = () => { void reader.cancel(); };
+  (async () => {
+    try {
+      for (;;) { const { value, done } = await reader.read(); if (done) break; encodeFrame(value); }
+    } catch { /* stopped */ }
+    if (running) void stop("screen share ended");
+  })();
 
   // ---- stats ----
   let tLast = performance.now(), sentLast = 0, bytesLast = 0, capLast = 0, encDropLast = 0;
@@ -380,15 +368,15 @@ export async function startStream(o: StreamOptions): Promise<StreamHandle> {
     o.signal?.removeEventListener("abort", abortStream);
     clearInterval(ping); clearInterval(statT);
     readerAbort?.();
-    media.getTracks().forEach(t => t.stop());
     try { encoder.close(); } catch { /* ignore */ }
     writer.discardVideo();
+    await releaseCapture();
     await Promise.race([
       send(encode.control(CONTROL.QUIT)),   // the -1 bridge exits → UI restored
       new Promise<void>((resolve) => setTimeout(resolve, 1000)),
     ]);
     writer.close();
-    try { await video.close(); } catch (e) { say("USB close: " + (e as Error).message); }
+    try { await video.close(); } catch (e) { say("stream close: " + (e as Error).message); }
     o.onStop?.(reason);
   }
 

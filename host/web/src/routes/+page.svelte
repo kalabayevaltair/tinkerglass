@@ -25,7 +25,7 @@
 <section class="hero">
   <div class="wrap hero-in">
     <div class="copy">
-      <span class="eyebrow">For DJI Goggles 3 · firmware {firmware.latest}</span>
+      <span class="eyebrow">For DJI Goggles 3 · firmware {firmware.platforms.zv902.latest}</span>
       <h1>Mods for your goggles, <span class="grad-text">installed from the browser.</span></h1>
       <p class="lede">
         Plug the goggles in, click Install, and find new entries in their menu. Nothing to download,
@@ -116,7 +116,7 @@
   <div class="card need">
     <h3>What you need</h3>
     <ul>
-      <li>DJI Goggles 3 with firmware {firmware.latest} (update with DJI Fly first)</li>
+      <li>DJI Goggles 3 with firmware {firmware.platforms.zv902.latest} (update with DJI Fly first). DJI Goggles N3: experimental, firmware 01.00.0900 only.</li>
       <li>Chrome or Edge on a computer, or Chrome on Android, and a USB-C cable. iPhone and iPad can't connect (iOS has no WebUSB).</li>
       <li>On Windows: the WinUSB driver for the goggles' <b>BULK Interface (Interface 4)</b>, once (<a href="https://zadig.akeo.ie">Zadig</a>)</li>
     </ul>

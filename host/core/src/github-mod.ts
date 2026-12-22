@@ -1,7 +1,7 @@
 import { prerelease, valid } from "semver";
 import { sha256Hex } from "./bundle.ts";
 import { device } from "./contract.ts";
-import { MOD_RELEASE_ASSET, readModRelease, type ModRelease } from "./mod/release.ts";
+import { MOD_RELEASE_ASSET, modReleaseAsset, readModRelease, type ModRelease } from "./mod/release.ts";
 import { githubModSource, requireGitHubModTopic, sameModSource, type ModSource } from "./mod/source.ts";
 
 type Fetch = typeof fetch;
@@ -60,8 +60,11 @@ function validateAssetUrl(response: Response, source: ModSource, id: number, all
     throw new Error("unexpected GitHub release download host");
 }
 
+/** Which of a release's archives to take: the one with this digest, else the one for this goggles model. */
+export interface ArchiveChoice { sha256?: string; platform?: string }
+
 /** Validate a latest release and its asset independently of the transport's credentials. */
-export async function fetchGitHubMod(source: ModSource, transport: GitHubModTransport, tag?: string): Promise<GitHubRelease> {
+export async function fetchGitHubMod(source: ModSource, transport: GitHubModTransport, tag?: string, choice: ArchiveChoice = {}): Promise<GitHubRelease> {
   if (!sameModSource(githubModSource(source.url), source))
     throw new Error("invalid mod source");
   const repository = await transport.repository(source);
@@ -87,15 +90,20 @@ export async function fetchGitHubMod(source: ModSource, transport: GitHubModTran
   if (!/^\d/.test(version) || !valid(version)) throw new Error("release tag is not a SemVer version");
   if (prerelease(version)) throw new Error("latest release has a prerelease SemVer tag");
   if (tag !== undefined && tag !== release.tag_name) throw new Error("GitHub release tag changed");
-  const candidates = release.assets.filter((asset) => record(asset) && asset.name === MOD_RELEASE_ASSET);
-  if (candidates.length !== 1 || !record(candidates[0])) throw new Error(`release must have one ${MOD_RELEASE_ASSET} asset`);
+  const assets = release.assets.filter(record);
+  const own = choice.platform === undefined ? MOD_RELEASE_ASSET : modReleaseAsset(choice.platform);
+  const name = assets.find((asset) => choice.sha256 !== undefined && asset.digest === `sha256:${choice.sha256}` &&
+    typeof asset.name === "string" && /^tinkerglass-mod(-[\w.-]+)?\.zip$/.test(asset.name))?.name as string | undefined
+    ?? (assets.some((asset) => asset.name === own) ? own : MOD_RELEASE_ASSET);
+  const candidates = assets.filter((asset) => asset.name === name);
+  if (candidates.length !== 1) throw new Error(`release must have one ${name} asset`);
   const asset = candidates[0];
   if (typeof asset.id !== "number" || !Number.isSafeInteger(asset.id) || asset.id <= 0 ||
       asset.state !== "uploaded" || typeof asset.size !== "number" || !Number.isSafeInteger(asset.size) ||
       asset.size < 0 || asset.size > device.limits.ram_bytes ||
       !(asset.digest === null || typeof asset.digest === "string" && /^sha256:[0-9a-f]{64}$/.test(asset.digest)))
     throw new Error("invalid GitHub release asset metadata");
-  const download = await transport.asset(source, release.tag_name, asset.id, MOD_RELEASE_ASSET);
+  const download = await transport.asset(source, release.tag_name, asset.id, name);
   if (!download.ok) throw new Error(`GitHub release download failed: HTTP ${download.status}`);
   validateAssetUrl(download, source, asset.id, transport.allowApiAsset);
   const archive = await boundedBody(download, device.limits.ram_bytes);
@@ -107,7 +115,7 @@ export async function fetchGitHubMod(source: ModSource, transport: GitHubModTran
 }
 
 /** Fetch a public repository's latest stable release without GitHub credentials. */
-export async function fetchPublicMod(source: ModSource, fetcher: Fetch = fetch, tag?: string): Promise<GitHubRelease> {
+export async function fetchPublicMod(source: ModSource, fetcher: Fetch = fetch, tag?: string, choice: ArchiveChoice = {}): Promise<GitHubRelease> {
   return fetchGitHubMod(source, {
     repository: (repo) => fetcher(`https://api.github.com/repos/${repo.owner}/${repo.repo}`, {
       headers: { Accept: "application/vnd.github+json" }, credentials: "omit", redirect: "error",
@@ -119,5 +127,5 @@ export async function fetchPublicMod(source: ModSource, fetcher: Fetch = fetch, 
       `https://github.com/${repo.owner}/${repo.repo}/releases/download/${encodeURIComponent(releaseTag)}/${name}`,
       { credentials: "omit" },
     ),
-  }, tag);
+  }, tag, choice);
 }

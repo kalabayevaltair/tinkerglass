@@ -2,14 +2,18 @@
   "schema": 2,
   "id": "core.link",
   "name": "Link",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "summary": "Serves the control interfaces of the tinkerglass USB mode: status, settings, files and app starts for the web app and PC apps, without ADB.",
   "license": "AGPL-3.0-or-later",
   "build": {
     "bins": {
       "tinkerglass_link": {
-        "src": ["link.c", "gen/tinkerglass-control.pb.c", "../../runtime/common/tgc.c"],
-        "include": ["gen"],
+        "src": ["link.c", "conn.c", "streams.c", "shell.c", "changes.c", "events.c",
+          "gen/tinkerglass-control.pb.c", "../../runtime/common/tgc.c",
+          "../../runtime/tgd/state.c", "../../runtime/tgd/index.c", "../../runtime/tgd/plat.c",
+          "../../runtime/tgd/tree.c", "../../runtime/tgd/boot.c", "../../runtime/tgd/usb.c",
+          "../../runtime/tgd/selinux.c"],
+        "include": ["gen", "../../runtime/tgd"],
         "use": ["nanopb"]
       }
     }

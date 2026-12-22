@@ -30,5 +30,5 @@
     background: var(--surface-2); color: var(--muted); font-size: 12px; font-weight: 600; }
   .trust { display: inline-flex; color: var(--muted); }
   .trust.ok { color: var(--ok); }
-  .star { display: inline-flex; color: #df7a14; }
+  .star { display: inline-flex; color: var(--star); }
 </style>

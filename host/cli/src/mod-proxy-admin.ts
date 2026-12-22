@@ -5,7 +5,9 @@ import {
 } from "../../proxy/src/admin-auth.ts";
 import { GITHUB_HOST } from "../../proxy/src/forge.ts";
 import proxyContract from "../../../contract/mod-proxy.json" with { type: "json" };
-import { MOD, register, type Args, type Command, type Out } from "./registry.ts";
+import { Option, InvalidArgumentError, type Command } from "commander";
+import { act, allowEmpty, type Out } from "./registry.ts";
+import { proxy } from "./mod-proxy.ts";
 
 const KEY_TTL_SECONDS = 60;
 const ADMIN_REQUEST_TIMEOUT_MS = 60_000;
@@ -13,29 +15,35 @@ const SEGMENT = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$/;
 const MOD_ID = /^[a-z][a-z0-9_]{1,31}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 
-function required(a: Args, key: string): string {
-  const value = a.flags.get(key);
-  if (typeof value !== "string" || !value) throw new Error(`--${key} needs a value`);
+/** What an admin request names; each command requires the parts it needs. */
+interface Target { repo?: string; tag?: string; mod?: string; sha256?: string }
+
+function required(value: string | undefined, key: string): string {
+  if (!value) throw new Error(`provide --${key}`);
   return value;
 }
 
-function repoPath(a: Args): string {
-  const parts = required(a, "repo").split("/");
+function repoPath(o: Target): string {
+  const parts = required(o.repo, "repo").split("/");
   if (parts.length !== 2 || parts.some((part) => !SEGMENT.test(part) || part.includes("..")))
     throw new Error("--repo must be owner/repository");
   return `/repos/${GITHUB_HOST}/${parts.map(encodeURIComponent).join("/")}`;
 }
 
-function releasePath(a: Args): string {
-  return `${repoPath(a)}/-/releases/${encodeURIComponent(required(a, "tag"))}`;
+function releasePath(o: Target): string {
+  return `${repoPath(o)}/-/releases/${encodeURIComponent(required(o.tag, "tag"))}`;
 }
 
-function variantPath(a: Args): string {
-  const mod = required(a, "mod");
+function modPath(o: Target): string {
+  const mod = required(o.mod, "mod");
   if (!MOD_ID.test(mod)) throw new Error("--mod must be a valid mod ID");
-  const digest = required(a, "sha256");
+  return `${releasePath(o)}/mods/${encodeURIComponent(mod)}`;
+}
+
+function variantPath(o: Target): string {
+  const digest = required(o.sha256, "sha256");
   if (!DIGEST.test(digest)) throw new Error("--sha256 must be a lowercase SHA-256 digest");
-  return `${releasePath(a)}/mods/${encodeURIComponent(mod)}/variants/${digest}`;
+  return `${modPath(o)}/variants/${digest}`;
 }
 
 export function proxyUrl(base: string, path: string): string {
@@ -51,19 +59,25 @@ export function proxyUrl(base: string, path: string): string {
   return url.toString();
 }
 
-export function authorization(a: Args, scope: AdminTokenScope): string {
-  const keyPath = a.flags.get("key");
-  const supplied = a.flags.get("token");
-  if (keyPath !== undefined && supplied !== undefined)
-    throw new Error("use either --key or --token, not both");
-  if (typeof supplied === "string") {
-    if (!supplied || /\s/.test(supplied)) throw new Error("--token must be a compact JWT");
-    return supplied;
+/** How a command proves itself to the proxy: a key signing a short-lived token, or a token made by `tg mod proxy token`. */
+export interface AuthOpts { url?: string; key?: string; token?: string }
+
+export function authOptions(c: Command): Command {
+  return c
+    .option("--url <url>", "mod proxy to talk to (default: the public proxy)")
+    .addOption(new Option("--key <pem>", "admin private key file").conflicts("token"))
+    .option("--token <jwt>", "admin token from tg mod proxy token");
+}
+
+export function authorization(o: AuthOpts, scope: AdminTokenScope): string {
+  if (o.token !== undefined) {
+    if (!o.token || /\s/.test(o.token)) throw new Error("--token must be a compact JWT");
+    return o.token;
   }
-  if (typeof keyPath !== "string" || !keyPath) throw new Error("provide --key or --token");
+  if (!o.key) throw new Error("provide --key or --token");
   let pem: string;
-  try { pem = readFileSync(keyPath, "utf8"); }
-  catch (error) { throw new Error(`cannot read admin private key ${keyPath}`, { cause: error }); }
+  try { pem = readFileSync(o.key, "utf8"); }
+  catch (error) { throw new Error(`cannot read admin private key ${o.key}`, { cause: error }); }
   return createAdminToken(pem, Date.now(), KEY_TTL_SECONDS, [scope]);
 }
 
@@ -109,109 +123,104 @@ export async function requestProxy(url: string, method: "POST" | "DELETE", token
   return 0;
 }
 
-interface AdminCommand {
+type Level = "repo" | "release" | "mod" | "variant";
+
+interface AdminCommand<O> {
   summary: string;
-  usage: string;
+  /** the part of the cache the command names; its options are required */
+  level?: Level;
   method: "POST" | "DELETE";
   scope: AdminTokenScope;
-  allowed: string[];
-  path(a: Args): string;
-  body?(a: Args): string | undefined;
+  options?(c: Command): Command;
+  usage?: string;
+  path(o: O & Target): string;
+  body?(o: O): string | undefined;
 }
 
-function registerAdmin(name: string, command: AdminCommand) {
-  register(name, {
-    summary: command.summary,
-    usage: command.usage,
-    run: async (a, out) => {
-      if (a.pos.length) throw new Error(`${a.cmd} takes no arguments`);
-      for (const [key, value] of a.flags) {
-        if (key === "json") {
-          if (value !== true) throw new Error("--json takes no value");
-          continue;
-        }
-        if (!command.allowed.includes(key)) throw new Error(`unknown ${a.cmd} option --${key}`);
-        if (value === true || (value === "" && key !== "reason"))
-          throw new Error(`--${key} needs a value`);
-      }
-      const url = proxyUrl(a.flags.has("url") ? required(a, "url") : proxyContract.public_url, command.path(a));
-      const token = authorization(a, command.scope);
-      return requestProxy(url, command.method, token, command.body?.(a), out);
-    },
-  });
+function adminCommand<O = object>(group: Command, name: string, command: AdminCommand<O>) {
+  const c = authOptions(group.command(name).description(command.summary));
+  if (command.usage) c.usage(command.usage);
+  const levels: Level[] = ["repo", "release", "mod", "variant"];
+  const depth = command.level ? levels.indexOf(command.level) : -1;
+  if (depth >= 0) c.requiredOption("--repo <owner/repo>", "GitHub repository of the mod");
+  if (depth >= 1) c.requiredOption("--tag <tag>", "release tag");
+  if (depth >= 2) c.requiredOption("--mod <id>", "mod ID");
+  if (depth >= 3) c.requiredOption("--sha256 <digest>", "archive SHA-256 of the variant");
+  command.options?.(c);
+  c.action(act<AuthOpts & O & Target>(async ({ opts, out }) => {
+    const url = proxyUrl(opts.url ?? proxyContract.public_url, command.path(opts));
+    const token = authorization(opts, command.scope);
+    return requestProxy(url, command.method, token, command.body?.(opts), out);
+  }));
 }
 
-const authFlags = ["url", "key", "token"];
-const repoFlags = [...authFlags, "repo"];
-const variantFlags = [...repoFlags, "tag", "mod", "sha256"];
-const authUsage = "[--key=<private-key.pem>|--token=<JWT>] [--url=<proxy-url>]";
+const yank = proxy.command("yank").description("yank cached variants");
+const attestation = proxy.command("attestation").description("manage cached attestations");
+const drop = proxy.command("drop").description("delete cached repositories, releases, mods and variants");
 
-registerAdmin(`${MOD}proxy yank add`, {
+adminCommand<{ reason?: string }>(yank, "add", {
   summary: "yank a cached variant with an optional reason",
-  usage: `tg mod proxy yank add ${authUsage} --repo=<owner/repo> --tag=<tag> --mod=<id> --sha256=<digest> [--reason=<text>]`,
-  method: "POST", scope: YANKS_WRITE_SCOPE, allowed: [...variantFlags, "reason"],
-  path: (a) => `${variantPath(a)}/yank`,
-  body: (a) => a.flags.has("reason") ? JSON.stringify({ reason: a.flags.get("reason") }) : undefined,
+  level: "variant", method: "POST", scope: YANKS_WRITE_SCOPE,
+  options: (c) => c.addOption(allowEmpty(new Option("--reason <text>", "why the variant is yanked"))),
+  path: (o) => `${variantPath(o)}/yank`,
+  body: (o) => o.reason !== undefined ? JSON.stringify({ reason: o.reason }) : undefined,
 });
 
-registerAdmin(`${MOD}proxy yank remove`, {
+adminCommand(yank, "remove", {
   summary: "clear a cached variant's yank",
-  usage: `tg mod proxy yank remove ${authUsage} --repo=<owner/repo> --tag=<tag> --mod=<id> --sha256=<digest>`,
-  method: "DELETE", scope: YANKS_WRITE_SCOPE, allowed: variantFlags,
-  path: (a) => `${variantPath(a)}/yank`,
+  level: "variant", method: "DELETE", scope: YANKS_WRITE_SCOPE,
+  path: (o) => `${variantPath(o)}/yank`,
 });
 
-registerAdmin(`${MOD}proxy attestation add`, {
+adminCommand<{ bundle: string }>(attestation, "add", {
   summary: "upload an attestation bundle or bundle array",
-  usage: `tg mod proxy attestation add ${authUsage} --repo=<owner/repo> --tag=<tag> --mod=<id> --sha256=<digest> --bundle=<json-file>`,
-  method: "POST", scope: ATTESTATIONS_WRITE_SCOPE, allowed: [...variantFlags, "bundle"],
-  path: (a) => `${variantPath(a)}/attestations`,
-  body: (a) => parseBundle(required(a, "bundle")),
+  level: "variant", method: "POST", scope: ATTESTATIONS_WRITE_SCOPE,
+  options: (c) => c.requiredOption("--bundle <file>", "attestation bundle (JSON)"),
+  path: (o) => `${variantPath(o)}/attestations`,
+  body: (o) => parseBundle(o.bundle),
 });
 
 const LOG_INDEX = /^(0|[1-9]\d{0,15})$/;
 
-registerAdmin(`${MOD}proxy attestation remove`, {
+adminCommand<{ logIndex?: string }>(attestation, "remove", {
   summary: "remove attestations: a variant's all or one by Rekor log index, or one by log index alone",
-  usage: `tg mod proxy attestation remove ${authUsage} (--log-index=<n> | --repo=<owner/repo> --tag=<tag> --mod=<id> --sha256=<digest> [--log-index=<n>])`,
-  method: "DELETE", scope: CACHE_DELETE_SCOPE, allowed: [...variantFlags, "log-index"],
-  path: (a) => {
-    const index = a.flags.get("log-index");
-    if (index !== undefined && !LOG_INDEX.test(String(index))) throw new Error("--log-index must be a non-negative integer");
-    if (index !== undefined && !["repo", "tag", "mod", "sha256"].some((flag) => a.flags.has(flag)))
-      return `/attestations/log/${index}`;
-    return `${variantPath(a)}/attestations${index !== undefined ? `?log-index=${index}` : ""}`;
+  usage: "(--log-index <n> | --repo <owner/repo> --tag <tag> --mod <id> --sha256 <digest> [--log-index <n>]) [options]",
+  method: "DELETE", scope: CACHE_DELETE_SCOPE,
+  options: (c) => c
+    .addOption(new Option("--log-index <n>", "Rekor log index of the attestation").argParser((v) => {
+      if (!LOG_INDEX.test(v)) throw new InvalidArgumentError("must be a non-negative integer");
+      return v;
+    }))
+    .option("--repo <owner/repo>", "GitHub repository of the mod")
+    .option("--tag <tag>", "release tag")
+    .option("--mod <id>", "mod ID")
+    .option("--sha256 <digest>", "archive SHA-256 of the variant"),
+  path: (o) => {
+    if (o.logIndex !== undefined && o.repo === undefined && o.tag === undefined && o.mod === undefined && o.sha256 === undefined) return `/attestations/log/${o.logIndex}`;
+    return `${variantPath(o)}/attestations${o.logIndex !== undefined ? `?log-index=${o.logIndex}` : ""}`;
   },
 });
 
-registerAdmin(`${MOD}proxy drop repo`, {
+adminCommand(drop, "repo", {
   summary: "delete a cached repository and its releases",
-  usage: `tg mod proxy drop repo ${authUsage} --repo=<owner/repo>`,
-  method: "DELETE", scope: CACHE_DELETE_SCOPE, allowed: repoFlags,
+  level: "repo", method: "DELETE", scope: CACHE_DELETE_SCOPE,
   path: repoPath,
 });
 
-registerAdmin(`${MOD}proxy drop release`, {
+adminCommand(drop, "release", {
   summary: "delete a cached release and its descendants",
-  usage: `tg mod proxy drop release ${authUsage} --repo=<owner/repo> --tag=<tag>`,
-  method: "DELETE", scope: CACHE_DELETE_SCOPE, allowed: [...repoFlags, "tag"],
+  level: "release", method: "DELETE", scope: CACHE_DELETE_SCOPE,
   path: releasePath,
 });
 
-registerAdmin(`${MOD}proxy drop mod`, {
+adminCommand(drop, "mod", {
   summary: "delete a mod and its variants from a cached release",
-  usage: `tg mod proxy drop mod ${authUsage} --repo=<owner/repo> --tag=<tag> --mod=<id>`,
-  method: "DELETE", scope: CACHE_DELETE_SCOPE, allowed: [...repoFlags, "tag", "mod"],
-  path: (a) => {
-    const mod = required(a, "mod");
-    if (!MOD_ID.test(mod)) throw new Error("--mod must be a valid mod ID");
-    return `${releasePath(a)}/mods/${encodeURIComponent(mod)}`;
-  },
+  level: "mod", method: "DELETE", scope: CACHE_DELETE_SCOPE,
+  path: modPath,
 });
 
-registerAdmin(`${MOD}proxy drop variant`, {
+adminCommand(drop, "variant", {
   summary: "delete one cached variant",
-  usage: `tg mod proxy drop variant ${authUsage} --repo=<owner/repo> --tag=<tag> --mod=<id> --sha256=<digest>`,
-  method: "DELETE", scope: CACHE_DELETE_SCOPE, allowed: variantFlags,
+  level: "variant", method: "DELETE", scope: CACHE_DELETE_SCOPE,
   path: variantPath,
 });

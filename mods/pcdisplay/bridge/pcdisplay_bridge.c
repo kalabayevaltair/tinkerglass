@@ -3,14 +3,14 @@
  * pcdisplay_bridge — goggles side of the PC Display mod (DJI Goggles 3 as a USB PC display
  * with head tracking).
  *
- *   PC ──USB bulk (tinkerglass video interface)──► pcdisplay_bridge ──► hw decode
- *                                                        ──► VIDEO0 plane / GFX1 pane
+ *   PC ──link stream (core.link, tg_stream.h)──► pcdisplay_bridge ──► hw decode
+ *                                                      ──► VIDEO0 plane / GFX1 pane
  *   PC ◄── head pose / frame stats ── pcdisplay_bridge ◄── MCU head attitude (hub, 100 Hz)
  *
  * Started from the More menu (tinkerglass core.menu) or by a launch request (the PC app and the
  * web app through the control link, `tg dev open pcdisplay`): the same way, the same binary. Once it
- * serves the video interface it writes its pid to $TG_RUN_DIR/ready (core.link answers a Launch
- * then). A TCP listener (-p) is for host tests only. While a stream is shown it holds
+ * listens on its stream socket it writes its pid to $TG_RUN_DIR/ready (core.link answers a Launch
+ * then; the PC opens its stream next). A TCP listener (-p) is for host tests only. While a stream is shown it holds
  * the GUI-hide lease of core.display. Writes only its run dir ($TG_RUN_DIR, default
  * tinkerglass's run/pcdisplay); never touches partitions, /system or /vendor. The bridge
  * protocol is the one of eyepiece-pc (docs there; schema: eyepiece-rpc.proto next to this mod).
@@ -41,10 +41,11 @@
 #include "bridge.h"
 #include "tg_contract.h"
 #include "tg_status.h"
+#include "tg_stream.h"
 #include "waiting_h264.h"
 
 /* ---- options ------------------------------------------------------------ */
-static int  opt_port = -1;          /* -p: TCP for host tests; normal use is USB only */
+static int  opt_port = -1;          /* -p: TCP for host tests; normal use is the link stream only */
 static int  opt_fb_w = 1920, opt_fb_h = 1080;
 static int  opt_cvt_threads = 4;
 static int  opt_video = 1, opt_headtrack = 1, opt_back = 0, opt_once = 0, opt_mcu_stop = 0;
@@ -185,7 +186,7 @@ void vlog(const char *fmt, ...) {
 /* ---- client socket ------------------------------------------------------- */
 static int g_cfd = -1;
 static int g_ls = -1;
-static int g_cfd_bulk;
+static int g_cfd_stream;            /* the client is a link stream: writes and reads have deadlines */
 static pthread_mutex_t g_tx_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static int write_all(int fd, const void *p, size_t n) {
@@ -198,7 +199,8 @@ static int write_all(int fd, const void *p, size_t n) {
     return 0;
 }
 
-static int write_bulk_all(int fd, const void *p, size_t n) {
+/* A PC that stops reading fills core.link's side: the bridge gives up on it instead of stalling. */
+static int write_stream_all(int fd, const void *p, size_t n) {
     const uint8_t *b = p;
     uint64_t deadline = now_us() + 500000;
     while (n) {
@@ -227,7 +229,7 @@ static int write_bulk_all(int fd, const void *p, size_t n) {
 }
 
 static int write_client_all(int fd, const void *p, size_t n) {
-    return g_cfd_bulk ? write_bulk_all(fd, p, n) : write_all(fd, p, n);
+    return g_cfd_stream ? write_stream_all(fd, p, n) : write_all(fd, p, n);
 }
 
 static int read_all(int fd, void *p, size_t n) {
@@ -241,15 +243,15 @@ static int read_all(int fd, void *p, size_t n) {
     return 0;
 }
 
-static int read_all_bulk(int fd, void *p, size_t n) {
+/* The PC pings every second: one that sends nothing for 5 s is gone. */
+static int read_all_stream(int fd, void *p, size_t n) {
     size_t requested = n;
     uint8_t *b = p;
     uint64_t deadline = now_us() + 5000000;
     while (n) {
         uint64_t now = now_us();
         if (now >= deadline) {
-            vlog("bulk: protocol read timed out (requested=%zu remaining=%zu)", requested, n);
-            bulk_log_diagnostics();
+            vlog("stream: protocol read timed out (requested=%zu remaining=%zu)", requested, n);
             return -1;
         }
         int timeout_ms = (int)((deadline - now + 999) / 1000);
@@ -257,23 +259,20 @@ static int read_all_bulk(int fd, void *p, size_t n) {
         int ready;
         do { ready = poll(&pfd, 1, timeout_ms); } while (ready < 0 && errno == EINTR && !g_exit);
         if (ready <= 0) {
-            vlog("bulk: protocol read %s (requested=%zu remaining=%zu)",
+            vlog("stream: protocol read %s (requested=%zu remaining=%zu)",
                  ready == 0 ? "timed out" : strerror(errno), requested, n);
-            bulk_log_diagnostics();
             return -1;
         }
         if (!(pfd.revents & POLLIN)) {
-            vlog("bulk: protocol socket closed (revents=0x%x requested=%zu remaining=%zu)",
+            vlog("stream: protocol socket closed (revents=0x%x requested=%zu remaining=%zu)",
                  pfd.revents, requested, n);
-            bulk_log_diagnostics();
             return -1;
         }
         ssize_t r = recv(fd, b, n, 0);
         if (r < 0 && errno == EINTR && !g_exit) continue;
         if (r <= 0) {
-            vlog("bulk: protocol socket %s (requested=%zu remaining=%zu)",
+            vlog("stream: protocol socket %s (requested=%zu remaining=%zu)",
                  r == 0 ? "EOF" : strerror(errno), requested, n);
-            bulk_log_diagnostics();
             return -1;
         }
         b += r;
@@ -836,16 +835,16 @@ static void status_write(int serving) {
     int n = tg_status_self(text, sizeof text);
     if (n < 0 || (size_t)n >= sizeof text) return;
     snprintf(text + n, sizeof text - n, "tone=%s\nvalue=%s\nshort=%s\nglyph=display\n",
-             serving ? "green" : "blue", serving ? "Serving a PC over USB" : "Ready, no PC connected", serving ? "PC" : "Ready");
+             serving ? "green" : "blue", serving ? "Serving a PC" : "Ready, no PC connected", serving ? "PC" : "Ready");
     if (tg_status_store(tmp_path(TG_HOME_STATUS), text) < 0) vlog("cannot write the status: %s", strerror(errno));
 }
 
-static void serve_client(int fd, int usb_bulk) {
+static void serve_client(int fd, int stream) {
     int one = 1;
-    if (!usb_bulk) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    if (!stream) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     pthread_mutex_lock(&g_tx_mu);
     g_cfd = fd;
-    g_cfd_bulk = usb_bulk;
+    g_cfd_stream = stream;
     pthread_mutex_unlock(&g_tx_mu);
     pthread_mutex_lock(&g_q_mu);
     g_need_key = 1;
@@ -882,7 +881,7 @@ static void serve_client(int fd, int usb_bulk) {
     int configured = 0;              /* this connection has an acknowledged Configure */
     while (!g_exit) {
         uint32_t length_be;
-        int read_result = usb_bulk ? read_all_bulk(fd, &length_be, sizeof(length_be)) : read_all(fd, &length_be, sizeof(length_be));
+        int read_result = stream ? read_all_stream(fd, &length_be, sizeof(length_be)) : read_all(fd, &length_be, sizeof(length_be));
         if (read_result < 0) break;
         uint32_t length = ntohl(length_be);
         if (!length || length > EP_MAX_PAYLOAD) {
@@ -891,7 +890,7 @@ static void serve_client(int fd, int usb_bulk) {
         }
         uint8_t *p = malloc(length);
         if (!p) { vlog("protocol: cannot allocate message buffer"); break; }
-        read_result = usb_bulk ? read_all_bulk(fd, p, length) : read_all(fd, p, length);
+        read_result = stream ? read_all_stream(fd, p, length) : read_all(fd, p, length);
         if (read_result < 0) { free(p); break; }
         eyepiece_rpc_v1_Envelope h;
         ep_bytes_t video, id;
@@ -1025,9 +1024,9 @@ static void serve_client(int fd, int usb_bulk) {
     }
     pthread_mutex_lock(&g_tx_mu);
     g_cfd = -1;
-    g_cfd_bulk = 0;
+    g_cfd_stream = 0;
     pthread_mutex_unlock(&g_tx_mu);
-    if (!usb_bulk) close(fd);
+    close(fd);
     if (opt_headtrack) headtrack_enable(0);   /* only while a PC asks for it */
     g_ht_on = 0;                              /* nothing of a connection outlives it */
     if (g_gui_alpha) gui_alpha_set(0);
@@ -1058,7 +1057,7 @@ static void usage(const char *a0) {
     fprintf(stderr,
         "usage: %s [options]\n"
         "  -p PORT     also listen on TCP 127.0.0.1:PORT (host tests; 0 = any free port). Without it\n"
-        "              only the USB video interface of the tinkerglass USB mode is served\n"
+        "              only the link stream (run/pcdisplay/stream.sock) is served\n"
         "  -A          with -p: listen on all interfaces instead of loopback\n"
         "  -s WxH      panel size the bridge reports (default 1920x1080)\n"
         "  -c N        colour-convert threads for alpha panes (default 4)\n"
@@ -1200,11 +1199,11 @@ int main(int argc, char **argv) {
     signal(SIGABRT, on_crash);
     signal(SIGILL, on_crash);
 
-    if (opt_port >= 0) vlog("pcdisplay_bridge (protocol v%d) starting (USB and TCP port %d, panel %dx%d)", EP_VERSION, opt_port, opt_fb_w, opt_fb_h);
-    else vlog("pcdisplay_bridge (protocol v%d) starting (USB, panel %dx%d)", EP_VERSION, opt_fb_w, opt_fb_h);
+    if (opt_port >= 0) vlog("pcdisplay_bridge (protocol v%d) starting (link stream and TCP port %d, panel %dx%d)", EP_VERSION, opt_port, opt_fb_w, opt_fb_h);
+    else vlog("pcdisplay_bridge (protocol v%d) starting (link stream, panel %dx%d)", EP_VERSION, opt_fb_w, opt_fb_h);
     pthread_t th, decode_th;
     int startup_failed = 0, ls = -1, decode_started = 0, r;
-    /* Before any thread (the key thread, the USB pumps): its forked child must not inherit a lock
+    /* Before any thread (the key thread): its forked child must not inherit a lock
      * another thread holds. It only undoes a killed stereo session's 3D timing. */
     if (opt_video && !opt_null_dec) dispout_reset_stale_3d();
     /* The key thread runs before the wait below so that Back cancels a queued launch; it only reads
@@ -1218,33 +1217,12 @@ int main(int argc, char **argv) {
         }
         pthread_detach(th);
     }
-    /* The bridge holds the interface before it takes the display: while another program (Screen
-     * Cast) has it, or before the USB mode brings it up, the goggles' display stays as it is. A
-     * menu bridge waits for it (Back cancels), a session bridge (-1) that cannot have it exits.
-     * The interface stays open: the loop below reuses it. */
-    if (opt_video && !opt_null_dec && opt_port < 0) {
-        int told = 0;
-        while (!g_exit) {
-            char holder[96];
-            if (bulk_ready()) {
-                if (bulk_open("pcdisplay", holder, sizeof holder) >= 0) break;
-                if (errno != EBUSY) {
-                    /* the endpoints went away after bulk_ready, or the lock cannot be written */
-                    if (opt_once) { vlog("cannot open the USB video interface: %s; exiting", strerror(errno)); goto shutdown; }
-                    if (told != 3) { vlog("cannot open the USB video interface: %s; waiting for it", strerror(errno)); told = 3; }
-                } else if (opt_once) {
-                    vlog("the USB video interface is in use by %s; exiting", holder[0] ? holder : "another program");
-                    goto shutdown;
-                } else if (told != 1) {
-                    vlog("the USB video interface is in use by %s; waiting for it", holder[0] ? holder : "another program");
-                    told = 1;
-                }
-            } else {
-                if (opt_once) break;     /* the PC launched it over the control link: the mode is up, the endpoints follow */
-                if (told != 2) { vlog("the USB video interface is not there (tinkerglass USB mode); waiting for it"); told = 2; }
-            }
-            usleep(500000);
-        }
+    /* The stream socket before the display: a bridge that nobody can reach must not hide the
+     * goggles' GUI. Without it only the host tests' TCP listener (-p) serves. */
+    int sls = tg_stream_listen("pcdisplay");
+    if (sls < 0) {
+        vlog("cannot offer the link stream: %s%s", strerror(errno), opt_port < 0 ? "; exiting" : " (TCP only)");
+        if (opt_port < 0) { startup_failed = 1; goto shutdown; }
     }
     if (opt_video && !opt_null_dec && !g_exit) {
         if (gui_hide_begin() == 0) {
@@ -1284,12 +1262,12 @@ int main(int argc, char **argv) {
         struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons((uint16_t)opt_port) };
         addr.sin_addr.s_addr = htonl(opt_any_addr ? INADDR_ANY : INADDR_LOOPBACK);
         if (ls < 0) {
-            vlog("socket: %s (USB only)", strerror(errno));
+            vlog("socket: %s (link stream only)", strerror(errno));
         } else {
             int one = 1;
             setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
             if (bind(ls, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(ls, 1) < 0) {
-                vlog("bind/listen :%d failed: %s (USB only)", opt_port, strerror(errno));
+                vlog("bind/listen :%d failed: %s (link stream only)", opt_port, strerror(errno));
                 close(ls);
                 ls = g_ls = -1;
             } else {
@@ -1301,62 +1279,38 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* The USB video interface (while the tinkerglass USB mode is up), and TCP with -p. The
-     * interface is opened when it exists and re-armed after every session. A session bridge
-     * (-1) that no client reaches in FIRST_CLIENT_S gives the display back. One that finds the
-     * interface in use by another program (Screen Cast) exits, and so does a menu bridge that has
-     * the display: a cast must not run while the waiting screen hides the goggles' GUI. */
-    int bulk_fd = -1, bulk_announced = 0, bulk_busy = 0, served = 0;
-    uint64_t bulk_retry = 0, first_deadline = now_us() + FIRST_CLIENT_S * 1000000ull;
+    /* The link stream, and TCP with -p: one client at a time. A session bridge (-1) that no client
+     * reaches in FIRST_CLIENT_S gives the display back. */
+    if (sls >= 0) ready_write();
+    int served = 0;
+    uint64_t first_deadline = now_us() + FIRST_CLIENT_S * 1000000ull;
     while (!g_exit) {
-        if (bulk_fd < 0 && now_us() >= bulk_retry && bulk_ready()) {
-            char holder[96];
-            bulk_fd = bulk_open("pcdisplay", holder, sizeof holder);
-            int busy = bulk_fd < 0 && errno == EBUSY;
-            if (bulk_fd >= 0 && !bulk_announced) { vlog("USB video interface open"); bulk_announced = 1; }
-            if (bulk_fd >= 0) ready_write();
-            if (bulk_fd < 0) bulk_retry = now_us() + 1000000;
-            int give_up = opt_once || g_gui_hidden;
-            if (busy && !bulk_busy)
-                vlog("the USB video interface is in use by %s; %s", holder[0] ? holder : "another program",
-                     give_up ? "exiting" : "waiting for it");
-            bulk_busy = busy;
-            if (busy && give_up) break;
-        }
         if (opt_once && !served && now_us() >= first_deadline) {
             vlog("no client within %d s; exiting", FIRST_CLIENT_S);
             break;
         }
         struct pollfd pfds[2];
         nfds_t nfd = 0;
-        int ls_index = -1, bulk_index = -1;
+        int ls_index = -1, sls_index = -1;
         if (ls >= 0) { ls_index = (int)nfd; pfds[nfd++] = (struct pollfd){ .fd = ls, .events = POLLIN }; }
-        if (bulk_fd >= 0) { bulk_index = (int)nfd; pfds[nfd++] = (struct pollfd){ .fd = bulk_fd, .events = POLLIN }; }
-        int ready = nfd ? poll(pfds, nfd, 500) : (usleep(500000), 0);   /* the timeout re-checks the interface */
+        if (sls >= 0) { sls_index = (int)nfd; pfds[nfd++] = (struct pollfd){ .fd = sls, .events = POLLIN }; }
+        int ready = poll(pfds, nfd, 500);       /* the timeout re-checks the first client's deadline */
         if (ready < 0) {
             if (errno == EINTR) continue;
             if (!g_exit) vlog("poll: %s", strerror(errno));
             break;
         }
         if (ready == 0) continue;
-        if (bulk_index >= 0 && pfds[bulk_index].revents) {
-            served = 1;
-            serve_client(bulk_fd, 1);
-            bulk_close();
-            bulk_fd = -1;
-            bulk_retry = now_us() + 200000;      /* not a busy loop when the interface is gone */
-            if (opt_once) break;
-            continue;
-        }
-        if (ls_index < 0 || !(pfds[ls_index].revents & POLLIN)) continue;
-        int fd = accept(ls, NULL, NULL);
+        int stream = sls_index >= 0 && (pfds[sls_index].revents & POLLIN);
+        if (!stream && (ls_index < 0 || !(pfds[ls_index].revents & POLLIN))) continue;
+        int fd = stream ? tg_stream_accept(sls, 0) : accept(ls, NULL, NULL);
         if (fd < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == ETIMEDOUT) continue;
             if (!g_exit) vlog("accept: %s", strerror(errno));
             break;
         }
         served = 1;
-        serve_client(fd, 0);
+        serve_client(fd, stream);
         if (opt_once) break;
     }
 
@@ -1370,7 +1324,6 @@ shutdown:
     if (decode_started && g_pane_active) pthread_join(decode_th, NULL);   /* releases GFX1 */
     else if (decode_started) pthread_detach(decode_th);
     if (ls >= 0) close(ls);
-    bulk_close();
     if (opt_headtrack) headtrack_stop();
     dispout_stereo_off();                /* VOP0 back to the 2D timing */
     restore_arhome();

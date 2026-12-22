@@ -65,7 +65,7 @@ jobs:
       - name: Build panel
         if: steps.mod.outputs.panel == 'true'
         working-directory: platform
-        run: ./tg dev panel --dir=../mod
+        run: pnpm tg dev panel --dir=../mod
       - name: Build mod release
         working-directory: platform
         env:
@@ -73,25 +73,31 @@ jobs:
           HAS_PANEL: ${{ steps.mod.outputs.panel }}
         run: |
           if [ "$HAS_PANEL" = true ]; then
-            ./tg dev pack --dir=../mod --panel="out/panels/$MOD_ID"
+            pnpm tg dev pack --dir=../mod --panel="out/panels/$MOD_ID"
           else
-            ./tg dev pack --dir=../mod
+            pnpm tg dev pack --dir=../mod
           fi
       - name: Attest mod provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
-          subject-path: platform/out/tinkerglass-mod.zip
+          subject-path: platform/out/tinkerglass-mod*.zip
       - name: Publish release
         working-directory: platform
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" out/tinkerglass-mod.zip --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" out/tinkerglass-mod*.zip --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
       - name: Announce release to the mod proxy
         if: inputs.mod-proxy != ''
         env:
           MOD_PROXY: ${{ inputs.mod-proxy }}
-        # the release is published already; a proxy that is down only delays caching it
         run: |
-          curl -fsS --max-time 30 --retry 3 --retry-all-errors -X POST \
-            "${MOD_PROXY%/}/repos/github.com/$GITHUB_REPOSITORY/-/releases/$GITHUB_REF_NAME" \
-            || echo "::warning::mod proxy did not accept the release"
+          body=$(mktemp)
+          rc=0
+          code=$(curl -sS --fail-with-body --max-time 30 --retry 3 --retry-all-errors -X POST \
+            -o "$body" -w '%{http_code}' \
+            "${MOD_PROXY%/}/repos/github.com/$GITHUB_REPOSITORY/-/releases/$GITHUB_REF_NAME") || rc=$?
+          cat "$body"
+          printf '\nmod proxy: HTTP %s\n' "$code"
+          rm -f "$body"
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+          case "$code" in 2??) ;; *) exit 1 ;; esac

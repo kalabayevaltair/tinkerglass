@@ -94,10 +94,20 @@ static int save_receipt(const char *id, const char *dir, const char *previous) {
     return tgc_fsync_dir(parent) < 0 ? 1 : 0;
 }
 
-static int new_install_id(char id[33], const char *dir, const char *previous) {
-    unsigned char bytes[16];
-    if (getentropy(bytes, sizeof bytes) < 0) return -1;
-    for (size_t i = 0; i < sizeof bytes; i++) snprintf(id + 2 * i, 3, "%02x", bytes[i]);
+static int valid_install_id(const char *s) {
+    if (!s || strlen(s) != 32) return 0;
+    for (size_t i = 0; i < 32; i++)
+        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return 0;
+    return 1;
+}
+
+static int new_install_id(char id[33], const char *dir, const char *previous, const char *given) {
+    if (given) snprintf(id, 33, "%s", given);
+    else {
+        unsigned char bytes[16];
+        if (getentropy(bytes, sizeof bytes) < 0) return -1;
+        for (size_t i = 0; i < sizeof bytes; i++) snprintf(id + 2 * i, 3, "%02x", bytes[i]);
+    }
     char p[TGC_PATH_MAX], why[300];
     const char *dirs[] = { TG_PATH_DATA_ROOT, TG_PATH_STATE };
     for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
@@ -121,16 +131,6 @@ static int read_receipt(const char *dir, const char *id, char previous[96]) {
     else if (prev[0] != 'v' || !tgc_valid_token(prev, 95)) return 0;
     if (previous) strcpy(previous, prev);
     return 1;
-}
-
-int tgd_lock_vendor(int flags) {
-    char vm[TGC_PATH_MAX];
-    tgc_path(vm, sizeof vm, TG_PATH_VENDOR_MOUNT);
-    int fd = open(vm, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    while (flock(fd, flags) < 0)
-        if (errno != EINTR) { close(fd); return -1; }
-    return fd;
 }
 
 static int lock_vendor(void) {
@@ -187,18 +187,20 @@ static int enter_ram(char *err, size_t n) {
 }
 
 /* End a RAM install (before a real install or an uninstall): stop its
- * session, stock UI back, unmount. What is on /vendor below shows again. */
+ * session, stock UI back, unmount. What is on /vendor below shows again. 1: done, but init does
+ * not report the stock UI running (tgd_stop_to_stock). */
 static int leave_ram(char *err, size_t n) {
     char root[TGC_PATH_MAX];
     vendor_root(root, sizeof root);
     if (check_root() < 0) { snprintf(err, n, "%s is not a directory", TG_PATH_VENDOR_ROOT); return -1; }
     if (!plat_is_tmpfs(root)) return 0;
-    if (tgd_stop_to_stock() < 0) { snprintf(err, n, "the RAM session did not stop"); return -1; }
+    int stock = tgd_stop_to_stock();
+    if (stock < 0) { snprintf(err, n, "the RAM session did not stop"); return -1; }
     if (plat_umount(root) < 0) { snprintf(err, n, "cannot unmount the RAM install"); return -1; }
     tgc_log('I', "tgd", "RAM install removed");
     /* the directory below is another one */
     if (check_root() < 0) { snprintf(err, n, "%s is not a directory", TG_PATH_VENDOR_ROOT); return -1; }
-    return 0;
+    return stock;
 }
 
 /* End a RAM try now, as a restart would: its session stops, the stock UI comes
@@ -206,17 +208,15 @@ static int leave_ram(char *err, size_t n) {
 int cmd_leave_ram(void) {
     char err[200];
     if (lock_vendor() < 0) return tgd_fail("cannot lock /vendor: %s", strerror(errno));
-    int was = tgd_is_ram();
-    if (leave_ram(err, sizeof err) < 0) return tgd_fail("%s", err);
+    int was = tgd_is_ram(), rc = leave_ram(err, sizeof err);
+    if (rc < 0) return tgd_fail("%s", err);
     g_ram = 0;
-    printf("{\"ok\":true,\"ram\":%s}\n", was ? "true" : "false");
+    if (rc > 0) {
+        tgd_fail("RAM try ended, but the stock UI does not run (init did not start it)");
+        return 3;
+    }
+    puts(was ? "RAM try ended: the stock UI is back; the version on /vendor (if any) is current again" : "no RAM try was running");
     return 0;
-}
-
-int tgd_is_ram(void) {
-    char root[TGC_PATH_MAX];
-    vendor_root(root, sizeof root);
-    return plat_is_tmpfs(root);
 }
 
 static int verify_stage(const idx_t *x, const char *stage, long long *total, char *err, int errlen) {
@@ -265,9 +265,9 @@ static int prepare_rc(const char *src) {
     if (lstat(rc, &st) == 0) { if (!S_ISREG(st.st_mode)) return -1; }
     else if (errno != ENOENT) return -1;
     if (!src) return 0;
-    char want[4096], have[4096];
+    static char want[16384], have[sizeof want];   /* tgd is one thread; the rc is ~6 KiB */
     long wl = tgc_read(src, want, sizeof want);
-    if (wl <= 0) return -1;
+    if (wl <= 0 || wl >= (long)sizeof want - 1) return -1;   /* only a whole file is compared */
     if (tgc_read(rc, have, sizeof have) == wl && !memcmp(want, have, (size_t)wl)) return 0;
     snprintf(tmp, sizeof tmp, "%s.new", rc);
     unlink(tmp);
@@ -419,9 +419,9 @@ static void move_legacy_data(void) {
     else tgc_log('I', "tgd", "data tree moved from %s to %s", TG_PATH_LEGACY_DATA_ROOT, TG_PATH_DATA_ROOT);
 }
 
-int cmd_commit(const char *stage_arg, int ram) {
+int cmd_commit(const char *stage_arg, int ram, const char *forced_id) {
     char stage[TGC_PATH_MAX], index_src[TGC_PATH_MAX], err[300];
-    tgc_log_echo(0);
+    if (forced_id && !valid_install_id(forced_id)) return tgd_fail("install id must be 32 lowercase hex digits");
     if (lock_vendor() < 0) return tgd_fail("cannot lock /vendor: %s", strerror(errno));
     tgc_path(stage, sizeof stage, stage_arg);
     snprintf(index_src, sizeof index_src, "%s/%s", stage, TG_FILE_INDEX);
@@ -510,7 +510,7 @@ int cmd_commit(const char *stage_arg, int ram) {
     /* before the receipt creates the new state directory, or the old state would stay behind */
     if (!fail) move_legacy_data();
     char id[33] = "";
-    int receipt = fail ? -1 : new_install_id(id, dirname, prev);
+    int receipt = fail ? -1 : new_install_id(id, dirname, prev, forced_id);
     if (!fail && receipt != 0) { fail = 1; what = receipt > 0 ? "receipt directory not synced" : "record install ID"; }
     int sw = fail ? -1 : identical ? 0 : swap_current(dirname);
     if (finish_rc(sw >= 0 && !ram, rc_ready, has_rc) < 0) {
@@ -536,21 +536,16 @@ int cmd_commit(const char *stage_arg, int ram) {
     idx_free(&x);
     char published[96];
     if ((fail || ro_fail) && receipt >= 0 && tgd_current_dir(published, sizeof published) == 0 && !strcmp(published, dirname)) {
-        char msg[420];
-        snprintf(msg, sizeof msg, "receipt %s published for %s (previous: %s), but %s%s", id, dirname,
-                 prev[0] ? prev : "none", fail ? what : "read-only remount failed", ro_fail ? "; /vendor is NOT read-only" : "");
-        printf("{\"ok\":false,\"error\":"); tgc_json_str(stdout, msg);
-        printf(",\"install_id\":\"%s\",\"dir\":\"%s\",\"previous\":", id, dirname);
-        tgc_json_str(stdout, prev[0] ? prev : NULL); puts("}");
-        return 1;
+        /* exit 3: the receipt (state/install_id) is this commit's; a host settles or reverts with it */
+        tgd_fail("receipt %s published for %s (previous: %s), but %s%s", id, dirname, prev[0] ? prev : "none",
+                 fail ? what : "read-only remount failed", ro_fail ? "; /vendor is NOT read-only" : "");
+        return 3;
     }
     if (fail) return tgd_fail("commit failed: %s%s", what, ro_fail ? "; /vendor is NOT read-only" : "");
     if (ro_fail) return tgd_fail("installed, but /vendor is NOT read-only");
-    printf("{\"ok\":true,\"dir\":\"%s\",\"install_id\":\"%s\",\"previous\":", dirname, id);
-    tgc_json_str(stdout, prev[0] ? prev : NULL);
-    printf(",\"boot_start\":%s,\"ram\":%s,\"tree\":", has_rc && !ram ? "true" : "false", ram ? "true" : "false");
-    tgc_json_str(stdout, terr[0] ? terr : NULL);
-    printf("}\n");
+    /* the install ID, directory and rollback target are in the receipt (state/install_id) */
+    printf("installed %s%s (install id %s, previous %s)%s%s\n", dirname, ram ? " in RAM" : "", id, prev[0] ? prev : "none",
+           terr[0] ? "; data tree: " : "", terr);
     return 0;
 }
 
@@ -571,23 +566,17 @@ int cmd_finalize(const char *expect, const char *id, int arm) {
     if (vendor_ro() < 0) return tgd_fail("%s/vendor is NOT read-only", clean ? "" : "cleanup failed (see the log); ");
     /* /vendor is read-only again: a cleanup failure is a warning, the install stands */
     char berr[300] = "";
-    int boot_failed = expect && tgd_arm(arm, berr, sizeof berr) < 0;
-    printf("{\"ok\":%s,\"kept\":\"%s\",\"cleanup\":", boot_failed ? "false" : "true", cur);
-    tgc_json_str(stdout, clean ? NULL : "failed (see the log)");
-    printf(",\"boot\":");
-    tgc_json_str(stdout, expect && !boot_failed ? (arm ? "armed" : "off") : NULL);
-    if (boot_failed) { printf(",\"error\":"); tgc_json_str(stdout, berr); }
-    printf("}\n");
-    return boot_failed ? 1 : 0;
+    if (expect && tgd_arm(arm, berr, sizeof berr) < 0) return tgd_fail("%s settled, but boot start: %s", cur, berr);
+    printf("kept %s%s%s\n", cur, clean ? "" : "; cleanup failed (see the log)",
+           !expect ? "" : arm ? "; boot start armed" : "; boot start off");
+    return 0;
 }
 
-/* `swapped` tells the installer whether `current` changed, also when the command failed. */
+/* Exit 3 when `current` changed although something failed: a host reads current itself. */
 static int rollback_result(int swapped, const char *current, const char *err) {
-    printf("{\"ok\":%s,\"swapped\":%s,\"current\":", err ? "false" : "true", swapped ? "true" : "false");
-    tgc_json_str(stdout, current);
-    if (err) { printf(",\"error\":"); tgc_json_str(stdout, err); }
-    printf("}\n");
-    return err ? 1 : 0;
+    if (!err) { printf("rolled back to %s\n", current); return 0; }
+    tgd_fail("%s (current: %s)", err, current[0] ? current : "none");
+    return swapped ? 3 : 1;
 }
 
 int cmd_rollback(const char *from, const char *id, const char *to) {
@@ -614,16 +603,15 @@ int cmd_rollback(const char *from, const char *id, const char *to) {
     }
     closedir(d);
     if (n != 1) return tgd_fail(n ? "more than one other version" : "no previous version to roll back to");
-    char path[TGC_PATH_MAX], indexed[96], why[200], rcsrc[TGC_PATH_MAX] = "";
+    char path[TGC_PATH_MAX], indexed[96], why[200] = "not a file", rcsrc[TGC_PATH_MAX] = "";
     struct stat st;
     snprintf(path, sizeof path, "%s/%s", root, other);
     if (lstat(path, &st) < 0 || !S_ISDIR(st.st_mode)) return tgd_fail("rollback target is not a directory");
     snprintf(path, sizeof path, "%s/%s/%s", root, other, TG_FILE_INDEX);
     idx_t x;
-    /* A rollback target may belong to an earlier SDK version than this tgd; once current swaps
-     * back, that version's own tgd runs it. */
-    if (lstat(path, &st) < 0 || !S_ISREG(st.st_mode) || idx_load_any_sdk(&x, path, why, sizeof why) < 0)
-        return tgd_fail("invalid index for rollback target %s", other);
+    /* idx_read: the target runs its own runtime, whose SDK may differ from this one's */
+    if (lstat(path, &st) < 0 || !S_ISREG(st.st_mode) || idx_read(&x, path, why, sizeof why) < 0)
+        return tgd_fail("invalid index for rollback target %s: %s", other, why);
     idx_dirname(&x, indexed, sizeof indexed);
     if (x.rc[0]) snprintf(rcsrc, sizeof rcsrc, "%s/%s/%s", root, other, x.rc);
     idx_free(&x);
@@ -708,11 +696,19 @@ int cmd_uninstall(int purge) {
         if (left) tgc_log('I', "tgd", "%d busy version(s) stay on /vendor until idle", left);
     }
 
-    /* user config and data stay unless purged; state, run and stage go */
-    const char *gone[] = { TG_PATH_STATE, TG_PATH_RUN, TG_PATH_STAGE, TG_PATH_UPLOADS };
+    /* user config and data stay unless purged; state, run and the temp folder go (this
+     * tgd may run from there: its inode stays) */
+    const char *gone[] = { TG_PATH_STATE, TG_PATH_RUN, TG_PATH_TMP };
     for (size_t i = 0; i < sizeof gone / sizeof gone[0]; i++) {
         char p[TGC_PATH_MAX];
         tgc_path(p, sizeof p, gone[i]);
+        tgc_rm_rf(p);
+    }
+    /* what 0.4.0 and earlier kept in the data root, now in the temp folder */
+    static const char *const old[] = { "stage", "uploads" };
+    for (size_t i = 0; i < sizeof old / sizeof old[0]; i++) {
+        char p[TGC_PATH_MAX];
+        tgc_join(p, sizeof p, TG_PATH_DATA_ROOT, old[i]);
         tgc_rm_rf(p);
     }
     if (purge) {
@@ -726,6 +722,8 @@ int cmd_uninstall(int purge) {
     }
     if (fail) return tgd_fail("uninstall incomplete%s", ro_fail ? "; /vendor is NOT read-only" : "");
     if (ro_fail) return tgd_fail("uninstalled, but /vendor is NOT read-only");
-    printf("{\"ok\":true,\"purged\":%s,\"ram\":%s,\"left\":%d}\n", purge ? "true" : "false", was_ram ? "true" : "false", left);
+    printf("removed%s%s", was_ram ? " (and the RAM try)" : "", purge ? " with config and data" : "; config and data kept");
+    if (left) printf("; %d version(s) still in use stay on /vendor until idle (the next install deletes them)", left);
+    putchar('\n');
     return 0;
 }

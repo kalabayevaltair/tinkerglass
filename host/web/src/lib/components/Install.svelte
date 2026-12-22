@@ -5,18 +5,22 @@
   import { goto } from "$app/navigation";
   import { resolve } from "$app/paths";
   import { app, localModIds } from "#web/app.svelte.ts";
-  import { isAlpha, isCore, modMaturity, requiredIds, supportsFirmware, type Manifest } from "#core/mod/manifest.ts";
-  import { device } from "#core/contract.ts";
+  import { isAlpha, isCore, modMaturity, requiredIds, supportsFirmware, supportsPlatform, type Manifest } from "#core/mod/manifest.ts";
+  import { installsEnforcing } from "#core/selinux.ts";
+  import { targetPlatform } from "#core/contract.ts";
   import { IS_DEV, PREVIEW_PR, SOURCE } from "#web/site.ts";
-  import Icon, { type IconName } from "./Icon.svelte";
+  import Icon from "./Icon.svelte";
+  import { modIcon } from "#web/mod-icons.ts";
   import MarketplaceInstall from "./MarketplaceInstall.svelte";
   import ExperimentalWarning from "./ExperimentalWarning.svelte";
 
   const preview = SOURCE === "preview";
 
+  const platform = $derived(app.fw?.platform ?? targetPlatform());
   const mods = $derived(
     (app.bundle?.meta.mods ?? []).filter((m) =>
-      !isCore(m.manifest.id) && (app.devMode || PREVIEW_PR !== undefined || !isAlpha(m.manifest))),
+      !isCore(m.manifest.id) && supportsPlatform(m.manifest, platform)
+      && (app.devMode || PREVIEW_PR !== undefined || !isAlpha(m.manifest))),
   );
   let chosen = $state<string[]>(app.selection());
   /** What the chosen mods require (the install adds it whatever its box says): id → the name of a mod that needs it */
@@ -37,7 +41,7 @@
   const hidden = $derived(picked.filter((m) => !mods.some((x) => x.manifest.id === m.manifest.id)).length);
   const reinstall = $derived(!!app.status?.installed);
   const blocked = $derived(!!app.busy);
-  const icon = (m: Manifest): IconName => m.id === "pcdisplay" ? "monitor" : m.id === "background" ? "image" : m.id === "sounds" ? "bolt" : "puzzle";
+  const enforcing = $derived(installsEnforcing(app.fw));
 
   function toggle(id: string, on: boolean) {
     chosen = on ? [...new Set([...chosen, id])] : chosen.filter((x) => x !== id);
@@ -50,20 +54,13 @@
   <MarketplaceInstall />
 {:else}
 <div class="stack">
-  {#if app.legacy?.running}
-    <div class="note warn">
-      <Icon name="alert" />
-      <strong>The older mod framework natartos is running.</strong>
-      <span>Restart the goggles (it doesn't start by itself), then connect again.</span>
-    </div>
-  {:else if app.legacy?.present}
+  {#if enforcing}
     <div class="note plain">
       <Icon name="info" />
-      <strong>natartos{app.legacy.version ? ` ${app.legacy.version}` : ""} is on the goggles.</strong>
-      <span>Installing tinkerglass replaces it. Trying first leaves it alone.</span>
+      <strong>Support for these goggles is experimental.</strong>
+      <span>There is no "Try" on them: an install stays until you uninstall it. If the new version does not start, the previous one comes back by itself.</span>
     </div>
   {/if}
-
   {#if !reinstall}
     <ExperimentalWarning />
   {/if}
@@ -94,15 +91,15 @@
         <li>
           <label class="mod" class:on>
             <input type="checkbox" checked={on} disabled={!!needed} onchange={(e) => toggle(x.id, e.currentTarget.checked)} />
-            <span class="mico"><Icon name={icon(x)} size={22} /></span>
+            <span class="mico"><Icon name={modIcon(x.id)} size={22} /></span>
             <span class="body">
               <span class="name"><strong>{x.name}</strong>
                 {#if x.default}<span class="pill accent">Recommended</span>{/if}
                 {#if modMaturity(x) !== "stable"}<span class="pill warn">{modMaturity(x).toUpperCase()}</span>{/if}</span>
               <span class="muted small">{x.summary}</span>
               {#if needed}<span class="small">Required by {needed}: installed with it.</span>{/if}
-              {#if x.schema === 3 && (!app.fw?.version || !supportsFirmware(x, device.platform, app.fw.version))}
-                <span class="small warn">Requires platform / firmware: {Object.entries(x.platforms).map(([platform, range]) => `${platform} ${range}`).join(", ")}.</span>
+              {#if x.schema === 3 && (!app.fw?.version || !supportsFirmware(x, platform, app.fw.version))}
+                <span class="small warn">Requires platform / firmware: {Object.entries(x.platforms).map(([p, range]) => `${p} ${range}`).join(", ")}.</span>
               {:else if x.schema === 2 && x.firmware && app.fw?.status === "supported" && app.fw.version && !x.firmware.includes(app.fw.version)}
                 <span class="small warn">Tested on firmware {x.firmware.join(", ")} only.</span>
               {/if}
@@ -120,17 +117,14 @@
       </p>
     {/if}
 
-    <!-- natartos running: nothing can be installed until the goggles restart (see the note above) -->
-    {#if !app.legacy?.running}
     <div class="row actions">
       <button class="primary big" onclick={() => go(false)} disabled={blocked}>
         <Icon name="download" /> {reinstall ? `Install ${selected} mod${selected === 1 ? "" : "s"}` : "Install"}
       </button>
       {#if reinstall}<button class="ghost" onclick={() => { app.screen = "overview"; void goto(resolve("/app")); }} disabled={!!app.busy}>Cancel</button>{/if}
       <!-- not when installed (outside previews): a try would hide the installed mods until the next restart -->
-      {#if !reinstall || preview}<button class="big ghost" onclick={() => go(true)} disabled={blocked}>Just try it (until restart)</button>{/if}
+      {#if (!reinstall || preview) && app.backend.ram}<button class="big ghost" onclick={() => go(true)} disabled={blocked}>Just try it (until restart)</button>{/if}
     </div>
-    {/if}
     <p class="small muted">{selected - hidden} of {mods.length} selected. The display and menu services come with every install.</p>
   </div>
 

@@ -75,7 +75,8 @@ test("a player that fails (no display) is a failure", posix, async () => {
 
 test("a player closed by the user is a normal stop", posix, async () => {
   await withPlayer("exit 0", async (sink, fails, stops) => {
-    await new Promise((ok) => setTimeout(ok, 300));
+    // the player has to be gone before the sink closes; a loaded machine takes longer than a fixed wait
+    for (let i = 0; i < 100 && !stops.length && !fails.length; i++) await new Promise((ok) => setTimeout(ok, 50));
     await sink.close();
     assert.deepEqual(fails, []);
     assert.deepEqual(stops, ["ffplay closed"]);

@@ -1,25 +1,33 @@
 // The support report: every log, whole, whatever the page shows.
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { linuxC } from "../../testing.ts";
 import { fileURLToPath } from "node:url";
-import { buildHostTgd, makeFakeRoot } from "../../../device/runtime/tgd/test/hostbuild.ts";
+import { buildHostLink, makeFakeRoot } from "../../../device/runtime/tgd/test/hostbuild.ts";
 import { collectReport } from "../src/report.ts";
+import { connectAdb } from "../src/adblink.ts";
+import { LinkGoggles } from "../src/goggles.ts";
+import { Role } from "../src/link.ts";
+import { sha256Hex } from "../src/bundle.ts";
+import { connected } from "../src/selinux.ts";
 import { FakeGoggles } from "./fake.ts";
-import { tmpDir } from "../../leftovers.ts";
+import { killAll, tmpDir } from "../../leftovers.ts";
 
 const { after, before, test } = linuxC;
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const TMP = tmpDir("report-");
+const LINK = join(TMP, "tinkerglass_link");
+let fake: FakeGoggles | undefined;
 before(() => {
   const root = join(TMP, "root");
   makeFakeRoot(root);
-  mkdirSync(join(root, "vendor/tinkerglass/current/bin"), { recursive: true });
-  buildHostTgd(REPO, join(root, "vendor/tinkerglass/current/bin/tgd"));
+  buildHostLink(REPO, LINK);
+  fake = new FakeGoggles(root);
 });
-after(() => rmSync(TMP, { recursive: true, force: true }));
+// also when before was skipped (no Linux, no cc) or failed
+after(async () => { try { await killAll(fake?.servers ?? []); } finally { rmSync(TMP, { recursive: true, force: true }); } });
 
 test("every log line of every level, both rotations, and the bridge's logs", async () => {
   const root = join(TMP, "root");
@@ -34,11 +42,16 @@ test("every log line of every level, both rotations, and the bridge's logs", asy
   mkdirSync(join(root, "data/tinkerglass/run/screencast"), { recursive: true });
   writeFileSync(join(root, "data/tinkerglass/run/screencast/bridge.log"), "1 casting\n");
   const host = ["connected (goggles)", "control link: no answer; retrying while the page is open"];
-  const r = await collectReport(new FakeGoggles(root), { client: "test", firmware: "01.00.1600", status: null, host });
+  await connected(fake!);
+  const data = new Uint8Array(readFileSync(LINK));
+  const g = new LinkGoggles(await connectAdb(fake!, { data, sha256: await sha256Hex(data) }, Role.CLI, "test"), "adb");
+  const r = await collectReport(g, { client: "test", platform: "test OS", firmware: "01.00.1600", status: null, host });
+  await g.link.close();
+  assert.equal(r.platform, "test OS");
   const e = r.logs["tinkerglass.log"];
   assert.match(e, /oldest line/);
-  assert.match(e, /line 899\n?$/);
-  assert.equal(e.split("\n").filter(Boolean).length, 901, "nothing cut, no level filtered");
+  assert.match(e, /line 899\n/);
+  assert.equal(e.split("\n").filter((l) => / (old\[1\]|m\[2\]) /.test(l)).length, 901, "nothing cut, no level filtered");
   assert.equal(r.logs["pcdisplay/bridge.log"], "1 bridge now\n");
   assert.equal(r.logs["pcdisplay/bridge.log.1"], "1 bridge before\n");
   assert.equal(r.logs["screencast/bridge.log"], "1 casting\n");

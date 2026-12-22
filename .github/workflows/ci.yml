@@ -1,8 +1,8 @@
 # Build and test everything on pushes to main and on pull requests (once per push: a branch is
 # built through its PR, not twice; a branch without a PR gets a run by hand: Actions → CI → Run
 # workflow, or `gh workflow run ci.yml --ref <branch>`). The "bundle" artifact is what
-# `./tg dev push --pr=<n>` and `./tg web` (without an NDK) download; "site" is what
-# `./tg web --pr=<n>` serves locally. Artifacts expire after 14 days.
+# `pnpm tg dev push --pr=<n>` and `pnpm tg web` (without an NDK) download; "site" is what
+# `pnpm tg web --pr=<n>` serves locally. Artifacts expire after 14 days.
 #
 # PR builds are versioned <version>-pr-<n>-<commit> (TG_VERSION_SUFFIX), the others, like local
 # builds, <version>-dev-<commit>, so the goggles, logs and app tell them from releases and each other.
@@ -28,6 +28,8 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # the release tags, for the protocol bump check
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
@@ -36,8 +38,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Generated TypeScript matches the schema and generator
         run: |
-          ./tg dev proto --ts-only
+          pnpm tg dev proto --ts-only
           git diff --exit-code host/core/src/gen
+      # client and server talk only with equal protocols: a schema changed since the last release
+      # needs a new one (fails here without the tags, never skips)
+      - name: The control schema changed only with a new protocol
+        run: pnpm tg dev proto --check-bump
       # the PR's head commit: the checkout is a merge commit; other builds get dev-<commit> by default
       - name: Version suffix of a pull request build
         if: github.event_name == 'pull_request'
@@ -46,22 +52,22 @@ jobs:
           SHA: ${{ github.event.pull_request.head.sha }}
         run: echo "TG_VERSION_SUFFIX=pr-${PR}-${SHA::7}" >> "$GITHUB_ENV"
       # the schema is eyepiece-pc's; this repository keeps a copy and the nanopb code generated from
-      # it (./tg dev proto). The two repositories change one after the other: a difference is a warning
+      # it (pnpm tg dev proto). The two repositories change one after the other: a difference is a warning
       - name: The schema is the one of eyepiece-pc
         run: |
           if git clone --quiet --depth 1 https://github.com/tinkerglass-org/eyepiece-pc "$RUNNER_TEMP/eyepiece-pc"; then
             diff -q "$RUNNER_TEMP/eyepiece-pc/contract/eyepiece-rpc.proto" mods/pcdisplay/eyepiece-rpc.proto ||
-              echo "::warning::mods/pcdisplay/eyepiece-rpc.proto differs from eyepiece-pc's: copy the schema and run ./tg dev proto-mod --dir=mods/pcdisplay"
+              echo "::warning::mods/pcdisplay/eyepiece-rpc.proto differs from eyepiece-pc's: copy the schema and run pnpm tg dev proto-mod --dir=mods/pcdisplay"
           else echo "::warning::could not clone eyepiece-pc to compare the schema"; fi
       - name: Typecheck (host)
         run: pnpm typecheck
       - name: Tests (tgd state machine, install flow, planner, DUML)
-        run: ./tg dev test --native
+        run: pnpm tg dev test --native
       - name: Build device code, including experimental mods (compile check)
-        run: ./tg dev build --experimental
+        run: pnpm tg dev build --experimental
       # attested on main, so without objects from the experimental build above
-      - name: Build the core-only bundle
-        run: ./tg dev build --core-only --no-cache
+      - name: Build the core-only bundles (Goggles 3, Goggles N3)
+        run: pnpm tg dev build --core-only --no-cache && pnpm tg dev build --core-only --no-cache --platform=zv300
       - name: Committed generated contract headers are current
         run: |
           git diff --exit-code device/sdk/tg_contract.h ':(glob)mods/*/gen/**'
@@ -71,9 +77,9 @@ jobs:
         run: |
           npx svelte-kit sync && npx svelte-check --tsconfig ./tsconfig.json --fail-on-warnings
           ../../node_modules/.bin/tsc -p src/service-worker/tsconfig.json
-      # with the bundle above; without --bundle it would build again, with the cache
+      # with the bundles above; without --bundle it would build again, with the cache
       - name: Build the static site
-        run: ./tg web --build --bundle="$(ls out/tinkerglass-*.zip)"
+        run: pnpm tg web --build --bundle="$(ls out/tinkerglass-*.zip | paste -sd, -)"
         env:
           VITE_TG_SOURCE: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'preview' || 'official' }}
           VITE_TG_DEV: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '1' || '' }}
@@ -81,6 +87,13 @@ jobs:
           VITE_TG_PR_TITLE: ${{ github.event.pull_request.title }}
           VITE_TG_REPO: ${{ github.server_url }}/${{ github.repository }}
           VITE_TG_MOD_PROXY: ${{ vars.MOD_PROXY_URL }}
+      # the compiled CLI with this site: what release.yml publishes as `tinkerglass` on npm
+      - name: The npm package installs and runs away from the checkout
+        run: |
+          node host/release/pack-npm.mjs
+          npm pack ./out/npm --pack-destination "$RUNNER_TEMP"
+          npm install --global --prefix "$RUNNER_TEMP/prefix" "$RUNNER_TEMP"/tinkerglass-*.tgz
+          "$RUNNER_TEMP/prefix/bin/tg" doctor
       - name: The built site works offline (service worker precaches all of it, manifest and icons)
         run: ./node_modules/.bin/tsx --test host/web/test/site.test.ts
         env:
@@ -113,7 +126,7 @@ jobs:
           path: pr/number
           retention-days: 14
   # the same tests in host/dev/Dockerfile's container, the way Windows and macOS developers run
-  # them (./tg dev test): keeps that image and the copy-and-install script working
+  # them (pnpm tg dev test): keeps that image and the copy-and-install script working
   container-tests:
     runs-on: ubuntu-latest
     steps:
@@ -125,4 +138,4 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Tests in the container
-        run: ./tg dev test --container
+        run: pnpm tg dev test --container

@@ -50,7 +50,7 @@ jobs:
       - name: Build panel
         if: steps.mod.outputs.panel == 'true'
         working-directory: platform
-        run: ./tg dev panel --dir=../mod
+        run: pnpm tg dev panel --dir=../mod
       - name: Build mod
         working-directory: platform
         env:
@@ -58,7 +58,7 @@ jobs:
           HAS_PANEL: ${{ steps.mod.outputs.panel }}
         run: |
           if [ "$HAS_PANEL" = true ]; then
-            ./tg dev pack --dir=../mod --panel="out/panels/$MOD_ID"
+            pnpm tg dev pack --dir=../mod --panel="out/panels/$MOD_ID"
           else
-            ./tg dev pack --dir=../mod
+            pnpm tg dev pack --dir=../mod
           fi

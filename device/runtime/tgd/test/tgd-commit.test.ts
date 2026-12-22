@@ -5,7 +5,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, closeSync, openSync, rmSync, symlinkSync, constants, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { device } from "../../../../host/core/src/contract.ts";
-import { BIN_DIR, TGD, makeRoot, withEnv, vendorEntries, published, leaseBase, leasePrerequisite, stage, tgd, read, installId, vendorRo, sleep, until, session, exited, finishUninstall, withHealthy, installArmed, CACHE, triggerFiles, triggerPresent, remounts, describe, test } from "./tgd.fixture.ts";
+import { BIN_DIR, REPO, TGD, makeRoot, withEnv, vendorEntries, published, leaseBase, leasePrerequisite, stage, tgd, read, installId, vendorRo, sleep, until, session, exited, finishUninstall, withHealthy, installArmed, CACHE, triggerFiles, triggerPresent, remounts, describe, test } from "./tgd.fixture.ts";
 
 // ---- install transaction -------------------------------------------------------
 
@@ -24,6 +24,14 @@ describe("commit", () => {
     assert.ok(!published(r, a.dir));
   });
 
+  test("a boot rc that differs only past its first 4 KiB is published", () => {
+    const r = makeRoot();
+    const head = `# ${"x".repeat(5000)}\nservice tinkerglass_boot /x\n`;
+    tgd(r, "commit", stage(r, { version: "0.1.0", rcData: `${head}# a\n` }));
+    assert.equal(tgd(r, "commit", stage(r, { version: "0.2.0", rcData: `${head}# b\n` })).ok, true);
+    assert.equal(read(r, "vendor/tinkerglass/boot.rc"), `${head}# b\n`);
+  });
+
   for (const fault of ["receipt", "swap"]) test(`a failed ${fault} does not remove the current armed boot rc`, () => {
     const r = makeRoot();
     installArmed(r);
@@ -35,6 +43,19 @@ describe("commit", () => {
     assert.equal(tgd(r, "status").dir, cur);
     assert.equal(read(r, "vendor/tinkerglass/boot.rc"), rc);
     assert.equal(triggerPresent(r), true);
+  });
+
+  test("commit uses the install id the link names, and refuses a malformed one", () => {
+    const r = makeRoot(), id = "a".repeat(32);
+    const res = tgd(r, "commit", stage(r), "--id", id);
+    assert.equal(res.ok, true, res.error);
+    assert.equal(res.install_id, id);
+    const bad = tgd(r, "commit", stage(r, { version: "0.2.0" }), "--id", "xyz");
+    assert.equal(bad.ok, false);
+    assert.match(String(bad.error), /install id/);
+    const none = tgd(r, "commit", stage(r, { version: "0.3.0" }), "--id");
+    assert.equal(none.code, 2, "--id without its operand is a usage error, not a random id");
+    assert.equal(installId(r), id, "the good commit's receipt is untouched");
   });
 
   test("an identical retry reports its published receipt when the directory sync fails", () => {
@@ -70,7 +91,8 @@ describe("commit", () => {
     const worker = session(withEnv(r, { TG_TEST_SETTLE_MS: "2500" }), "start");
     try {
       await until(() => !!read(r, "ui.log"));
-      const b = tgd(r, "commit", stage(r, { version: "0.2.0" }));
+      // the same TGD binary, so the switch stays in this supervisor (a staged fake cannot exec)
+      const b = tgd(r, "commit", stage(r, { version: "0.2.0", binaries: { "bin/tgd": readFileSync(TGD) } }));
       writeFileSync(join(r.dir, "data/tinkerglass/run/switch.req"), "switch\n");
       await until(() => read(r, "data/tinkerglass/log/tinkerglass.log").includes(`switching to ${b.dir}`));
       for (const version of ["0.3.0", "0.4.0"]) assert.equal(tgd(r, "commit", stage(r, { version })).ok, true);
@@ -293,7 +315,8 @@ describe("commit", () => {
     const p = spawnSync(TGD, ["commit", stage(r, { version: "0.2.0" })], {
       env: { ...r.env, TG_TEST_REMOUNT_FAIL: "1" }, encoding: "utf8",
     });
-    assert.match(p.stdout, /"ok":false/);
+    assert.equal(p.status, 1);
+    assert.match(p.stdout, /cannot remount/);
     assert.equal(readlinkSync(join(r.dir, "vendor/tinkerglass/current")), before);
   });
 
@@ -315,19 +338,16 @@ describe("commit", () => {
     assert.ok(vendorRo(r));
   });
 
-  test("rollback / revert accepts a previous version built for an earlier SDK", () => {
+  test("rollback to a version of another SDK: it runs its own runtime", () => {
     const r = makeRoot();
-    const a = tgd(r, "commit", stage(r, { version: "0.1.0" })).dir;
-    const b = tgd(r, "commit", stage(r, { version: "0.2.0" })).dir;
-    // Simulate previous version having been installed under an older SDK (e.g. 1.4.0 -> 1.5.0 upgrade)
-    const oldIdxPath = join(r.dir, "vendor/tinkerglass", String(a), "index");
-    const patched = readFileSync(oldIdxPath, "utf8").replace(/^sdk .*$/m, "sdk 1.4.0");
-    assert.notEqual(patched, readFileSync(oldIdxPath, "utf8"));
-    writeFileSync(oldIdxPath, patched);
-    const rb = tgd(r, "revert", String(b), installId(r), String(a));
-    assert.deepEqual(rb, { ok: true, swapped: true, current: a });
-    assert.equal(readlinkSync(join(r.dir, "vendor/tinkerglass/current")), a);
-    assert.ok(vendorRo(r));
+    const v1 = tgd(r, "commit", stage(r, { version: "0.1.0" })).dir;
+    tgd(r, "commit", stage(r, { version: "0.2.0" }));
+    const index = join(r.dir, "vendor/tinkerglass", String(v1), "index");
+    chmodSync(index, 0o644);
+    writeFileSync(index, readFileSync(index, "utf8").replace(/^sdk .*$/m, "sdk 1"));
+    const rb = tgd(r, "rollback");
+    assert.equal(rb.ok, true, rb.error);
+    assert.equal(rb.current, v1);
   });
 
   test("a revert publishes the target's boot rc, or removes it and disarms when the target has none", () => {
@@ -336,7 +356,8 @@ describe("commit", () => {
     const a = tgd(r, "commit", stage(r, { version: "0.1.0", rcData: "on property:dji.tinkerglass.usb=1\n" })).dir;
     const b = tgd(r, "commit", stage(r, { version: "0.2.0", rcData: "on property:dji.tinkerglass.usb=2\n" })).dir;
     assert.equal(readFileSync(rc, "utf8"), "on property:dji.tinkerglass.usb=2\n");
-    assert.deepEqual(tgd(r, "revert", String(b), installId(r), String(a)), { ok: true, swapped: true, current: a });
+    const rvr = tgd(r, "revert", String(b), installId(r), String(a));
+    assert.deepEqual([rvr.ok, rvr.swapped, rvr.current], [true, true, a]);
     assert.equal(readFileSync(rc, "utf8"), "on property:dji.tinkerglass.usb=1\n");
     assert.ok(!existsSync(rc + ".new"));
     assert.ok(vendorRo(r));
@@ -346,7 +367,8 @@ describe("commit", () => {
     const withRc = tgd(n, "commit", stage(n, { version: "0.2.0" })).dir;
     assert.equal(tgd(n, "arm").ok, true);
     assert.equal(triggerPresent(n), true);
-    assert.deepEqual(tgd(n, "revert", String(withRc), installId(n), String(plain)), { ok: true, swapped: true, current: plain });
+    const rvn = tgd(n, "revert", String(withRc), installId(n), String(plain));
+    assert.deepEqual([rvn.ok, rvn.swapped, rvn.current], [true, true, plain]);
     assert.ok(!existsSync(join(n.dir, "vendor/tinkerglass/boot.rc")));
     assert.equal(triggerPresent(n), false, "no trigger armed for the removed rc");
     assert.equal(tgd(n, "status").armed, false);
@@ -406,7 +428,8 @@ describe("commit", () => {
       const b = tgd(r, "commit", stage(r, { version: "0.2.0" })).dir;
       assert.equal(tgd(r, "finalize").ok, true);
       const c = tgd(r, "commit", stage(r, { version: "0.3.0" })).dir;
-      assert.deepEqual(tgd(r, "revert", String(c), installId(r), String(b)), { ok: true, swapped: true, current: b });
+      const rv = tgd(r, "revert", String(c), installId(r), String(b));
+      assert.deepEqual([rv.ok, rv.swapped, rv.current], [true, true, b]);
       assert.deepEqual(tgd(r, "status").other_versions, [a]);
       assert.ok(maps().includes(mapped + "\n"));
       assert.ok(vendorRo(r));
@@ -426,7 +449,8 @@ describe("commit", () => {
     assert.equal(full.ok, false);
     assert.match(String(full.error), /not enough space/);
     assert.ok(published(r, a));
-    assert.deepEqual(tgd(r, "revert", String(b), installId(r), String(a)), { ok: true, swapped: true, current: a });
+    const rv = tgd(r, "revert", String(b), installId(r), String(a));
+    assert.deepEqual([rv.ok, rv.swapped, rv.current], [true, true, a]);
     assert.ok(!published(r, b));
     const c = tgd(small, "commit", stage(r, { version: "0.3.0", ...pad }));
     assert.equal(c.ok, true, JSON.stringify(c));
@@ -448,7 +472,7 @@ describe("commit", () => {
       assert.equal(remounts(r), before, "and has not touched /vendor");
       writeFileSync(release, "");
       assert.equal(await exited(fin), 0);
-      assert.match(outp, /"ok":true/);
+      assert.match(outp, /^kept v/);
     } finally { writeFileSync(release, ""); await exited(holder); }
   });
 
@@ -496,6 +520,7 @@ describe("commit", () => {
     const b = tgd(r, "commit", stage(r, { version: "0.2.0" })).dir;
     const stale = tgd(r, "settle", String(a), installId(r), "arm");
     assert.match(String(stale.error), /a later install replaced it/);
+    assert.equal(stale.cleanup, null, "refused before any cleanup");
     assert.equal(tgd(r, "status").armed, false, "boot start untouched");
     const stuck = join(r.dir, "vendor/tinkerglass/.build-v9.9.9-x");
     mkdirSync(stuck); writeFileSync(join(stuck, "f"), "x"); chmodSync(stuck, 0o555);
@@ -574,8 +599,20 @@ describe("commit", () => {
     rmSync(cfg, { recursive: true });
     writeFileSync(cfg, "not a directory");
     const p = spawnSync(join(r.dir, "vendor/tinkerglass", String(v), "bin/tgd"), ["uninstall", "--purge"], { env: r.env, encoding: "utf8" });
-    assert.match(p.stdout, /"ok":true/, p.stdout + p.stderr);
-    assert.ok(!existsSync(join(r.dir, "data/tinkerglass")));
+    assert.equal(p.status, 0, p.stdout + p.stderr);
+    assert.match(p.stdout, /^removed with config and data/);
+    assert.ok(!existsSync(join(r.dir, "data/tinkerglass")), "the temp folder with it");
+  });
+
+  test("an installed tgd uninstalls from its copy in the temp folder, which goes too (config and data stay)", () => {
+    const r = makeRoot();
+    const v = tgd(r, "commit", stage(r, { binaries: { "bin/tgd": readFileSync(TGD) } })).dir;
+    const p = spawnSync(join(r.dir, "vendor/tinkerglass", String(v), "bin/tgd"), ["uninstall"], { env: r.env, encoding: "utf8" });
+    assert.equal(p.status, 0, p.stdout + p.stderr);
+    assert.match(p.stdout, /^removed; config and data kept/);
+    assert.ok(!existsSync(join(r.dir, "vendor/tinkerglass")));
+    assert.ok(!existsSync(join(r.dir, "data/tinkerglass/tmp")), "no copy left: the temp folder is not user data");
+    assert.ok(existsSync(join(r.dir, "data/tinkerglass/config")));
   });
 
   test("the boot rc is installed at a fixed path; a reinstall keeps it byte-identical", () => {
@@ -633,7 +670,8 @@ describe("commit", () => {
   test("usb switch: refused while the mode is off, a no-op when it is active", () => {
     const r = makeRoot();
     mkdirSync(join(r.dir, "data/tinkerglass/state"), { recursive: true });
-    assert.equal(tgd(r, "usb", "off").enabled, false);
+    const disabled = tgd(r, "usb", "off");
+    assert.deepEqual([disabled.enabled, disabled.active], [false, false], disabled.line);
     const off = tgd(r, "usb", "switch");
     assert.equal(off.ok, false);
     assert.match(String(off.error), /USB mode is off/);
@@ -651,9 +689,9 @@ describe("commit", () => {
     const r = makeRoot();
     mkdirSync(join(r.dir, "data/tinkerglass/state"), { recursive: true });
     const ffs = join(r.dir, "dev/usb-ffs");
-    mkdirSync(join(ffs, device.usb.functions.control0), { recursive: true });
+    mkdirSync(join(ffs, device.usb.functions.link0), { recursive: true });
     assert.equal(tgd(r, "usb").restart, true);
-    assert.equal((tgd(r, "status").usb as { restart: boolean }).restart, true);
+    assert.match(String(tgd(r, "status").usb), /older boot\.rc is loaded/);
     const old = tgd(r, "usb", "switch");
     assert.equal(old.ok, false);
     assert.match(String(old.error), /older boot\.rc is loaded; restart the goggles once/);
@@ -663,10 +701,31 @@ describe("commit", () => {
     writeFileSync(join(r.dir, "props/dji.tinkerglass.usb_layout"), "tinkerglass");
     assert.equal(tgd(r, "usb").restart, true, "the previous layout's rc");
     writeFileSync(join(r.dir, "props/dji.tinkerglass.usb_layout"), device.usb.config_mode);
+    assert.equal(tgd(r, "usb").restart, true, "the old link layout names the same USB mode");
+    writeFileSync(join(r.dir, "props/dji.tinkerglass.usb_layout"), device.usb.layout);
     assert.equal(tgd(r, "usb").restart, false);
-    assert.equal((tgd(r, "status").usb as { restart: boolean }).restart, false);
+    assert.doesNotMatch(String(tgd(r, "status").usb), /older boot\.rc/);
     const now = tgd(r, "usb", "switch");
     assert.deepEqual([now.ok, now.switching], [true, true]);
+  });
+
+  test("usb restart: against the installed boot.rc, not this build's layout (a host's newer server)", () => {
+    const r = makeRoot();
+    mkdirSync(join(r.dir, "data/tinkerglass/state"), { recursive: true });
+    mkdirSync(join(r.dir, "dev/usb-ffs", device.usb.functions.link0), { recursive: true });
+    mkdirSync(join(r.dir, "props"), { recursive: true });
+    const rc = readFileSync(join(REPO, "device/runtime/boot/boot.rc"), "utf8");
+    assert.match(rc, new RegExp(`\\n    setprop dji\\.tinkerglass\\.usb_layout ${device.usb.layout}\\n`));
+    mkdirSync(join(r.dir, "vendor/tinkerglass"), { recursive: true });
+    // an rc from before layouts (0.4.0): it records none, and it is what init loaded
+    writeFileSync(join(r.dir, "vendor/tinkerglass/boot.rc"), rc.replace(/\n *setprop dji\.tinkerglass\.usb_layout .*/, ""));
+    assert.equal(tgd(r, "usb").restart, false, "the installed rc is the loaded one");
+    writeFileSync(join(r.dir, "props/dji.tinkerglass.usb_layout"), device.usb.layout);
+    assert.equal(tgd(r, "usb").restart, true, "a newer rc is loaded than installed");
+    writeFileSync(join(r.dir, "vendor/tinkerglass/boot.rc"), rc);
+    assert.equal(tgd(r, "usb").restart, false);
+    rmSync(join(r.dir, "props/dji.tinkerglass.usb_layout"));
+    assert.equal(tgd(r, "usb").restart, true, "an update without a restart");
   });
 
   test("usb switch: refused when the loaded rc answers the ping with another layout and set up nothing", async () => {
@@ -683,7 +742,7 @@ describe("commit", () => {
         if (read(r, "props/dji.tinkerglass.ping").trim() === "1" && read(r, "props/dji.tinkerglass.pong").trim() === "0")
           writeFileSync(join(r.dir, "props/dji.tinkerglass.pong"), pong);
       }, 20);
-      c.on("exit", () => { clearInterval(t); done(JSON.parse(out.trim().split("\n").pop() ?? "{}")); });
+      c.on("exit", (code) => { clearInterval(t); done({ ok: code === 0, error: out.trim().split("\n").pop() }); });
     });
     const old = await run("1");
     assert.equal(old.ok, false);
@@ -691,7 +750,7 @@ describe("commit", () => {
     for (const prop of ["ctl.loadrc", "sys.usb.config", "dji.tinkerglass.usb"])
       assert.equal(existsSync(join(r.dir, "props", prop)), false, `${prop} untouched`);
     rmSync(join(r.dir, "props/dji.tinkerglass.ping"));
-    const now = await run(device.usb.config_mode);
+    const now = await run(device.usb.layout);
     assert.equal(now.ok, true, "this version's rc answers with its own layout");
   });
 
@@ -749,9 +808,11 @@ describe("commit", () => {
     const r = makeRoot();
     installArmed(r);
     writeFileSync(join(r.dir, "data/tinkerglass/config/demo.conf"), "x=1\n");
+    for (const d of ["stage", "uploads"]) mkdirSync(join(r.dir, "data/tinkerglass", d, "files"), { recursive: true });   // as 0.4.0 left them
     const res = tgd(r, "uninstall");
     assert.equal(res.ok, true);
     assert.equal(res.left, 0);
+    for (const d of ["stage", "uploads"]) assert.ok(!existsSync(join(r.dir, "data/tinkerglass", d)), `0.4.0's ${d} removed`);
     assert.ok(!existsSync(join(r.dir, "vendor/tinkerglass")));
     assert.equal(triggerFiles(r).tag + triggerFiles(r).block, "", "no trigger left for the next boot");
     assert.ok(!existsSync(join(r.dir, "data/tinkerglass/state")));

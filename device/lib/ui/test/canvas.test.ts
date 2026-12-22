@@ -33,7 +33,7 @@ test("a canvas starts transparent, draws with the fonts, presents nothing and ta
   });
   assert.equal(p.status, 0, p.stdout + p.stderr);
   // straight alpha over transparency keeps the colour's own alpha (the overlay card premultiplies)
-  assert.equal(p.stdout, "blank=0 text_w=1 drawn=1 half_alpha=128 present=-1 key=1\n");
+  assert.equal(p.stdout, "palette=5fd4c4/112233 corner=40/20 styled=0/1 invalid=0\nblank=0 text_w=1 drawn=1 half_alpha=128 present=-1 key=1\n");
   assert.deepEqual(readdirSync(join(run, "display")), [], "no lease, no popup");
 });
 

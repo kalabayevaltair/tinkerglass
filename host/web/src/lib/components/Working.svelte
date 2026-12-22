@@ -6,6 +6,7 @@
   import { app } from "#web/app.svelte.ts";
   import { STEPS, estimate, formatRemaining } from "#web/progress.ts";
   import Icon from "./Icon.svelte";
+  import ReportButtons from "./ReportButtons.svelte";
 
   /** compact: in the overview (restart, applying settings); slim: a small box while the final
    *  health check of an install runs behind the overview */
@@ -23,6 +24,8 @@
   const left = $derived(formatRemaining(est?.remainingS ?? null));
   const R = 52, C = 2 * Math.PI * R;
   let showLog = $state(false);
+  /** the write warning sits in the line that is always there: the card keeps its height */
+  const WRITE_WARN = "Do not unplug them or switch them off until this step ends.";
   const verb = $derived(({ try: "Trying", update: "Updating", downgrade: "Downgrading", install: "Installing", restart: "Restarting", save: "Applying" } as const)[app.op?.kind ?? "install"]);
 
   // a press on a control this operation disabled (app.nudges): the progress and its time left
@@ -66,8 +69,20 @@
       <div class="stack tight">
         <span class="eyebrow">{verb}</span>
         <h2>{app.op?.title ?? app.busy ?? "Working"}…</h2>
-        {#if !compact}<p class="muted small">Keep the goggles plugged in. Their screen goes dark for a moment while the menu restarts.</p>{/if}
+        {#if !compact}
+          <!-- the one dangerous write, in the line the caution always has: nothing appears to
+               push the steps down (the compact card has no such line, so it gets a note) -->
+          <p class="small caution" class:warn={est.writing} role={est.writing ? "status" : undefined}>
+            {#if est.writing}<strong>Writing to the goggles now.</strong> {WRITE_WARN}{:else}<span class="muted">Keep the goggles plugged in. Their screen goes dark for a moment while the menu restarts.</span>{/if}
+          </p>
+        {/if}
       </div>
+      {#if est.writing && compact}
+        <p class="note warn small" role="status"><strong>Writing to the goggles now.</strong> {WRITE_WARN}</p>
+      {/if}
+      {#if est.slow}
+        <p class="note small" role="status">{est.slow}. It goes on by itself; the details below say what the goggles do.</p>
+      {/if}
       <ol class="steps">
         {#each steps as s (s.key)}
           {@const st = est.states[s.key]}
@@ -91,8 +106,9 @@
         {/each}
       </ol>
       {#if !compact}
-        <div>
+        <div class="row">
           <button class="link small" onclick={() => (showLog = !showLog)} aria-expanded={showLog}>{showLog ? "Hide" : "Show"} details</button>
+          <ReportButtons />
         </div>
         {#if showLog}<pre class="log">{app.lines.slice(-30).join("\n")}</pre>{/if}
       {/if}
@@ -116,8 +132,10 @@
   .left { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .side { display: grid; gap: 18px; min-width: 0; }
   .tight { gap: 6px; }
-  .steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
-  .steps li { display: flex; gap: 12px; align-items: flex-start; padding: 6px 0; color: var(--muted); position: relative; }
+  /* inline: the caution line changes its words and colour, never the layout */
+  .caution.warn { color: var(--warn); }
+  .steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; min-width: 0; }
+  .steps li { display: flex; gap: 12px; align-items: flex-start; padding: 6px 0; color: var(--muted); position: relative; min-width: 0; }
   /* the line between the marks */
   .steps li:not(:last-child)::before { content: ""; position: absolute; left: 11px; top: 32px; bottom: -4px; width: 2px; background: var(--line); }
   .steps li.done:not(:last-child)::before { background: var(--ok); }
@@ -129,7 +147,7 @@
   .spin { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--accent); border-right-color: transparent; animation: spin 0.8s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   .label { display: grid; gap: 4px; padding-top: 1px; min-width: 0; }
-  .detail { display: flex; align-items: center; gap: 10px; min-height: 1lh; font-weight: 450; font-size: 13.5px; color: var(--muted); }
+  .detail { display: flex; align-items: center; gap: 10px; min-height: 1lh; min-width: 0; font-weight: 450; font-size: 13.5px; color: var(--muted); }
   .dtext { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .mini { display: block; flex: 1 0 60px; height: 5px; border-radius: 99px; background: var(--surface-2); overflow: hidden; max-width: 200px; }
   .mini span { display: block; height: 100%; background: var(--accent) var(--grad); border-radius: inherit; transition: width 0.3s; }

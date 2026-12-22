@@ -4,6 +4,11 @@
   "version": "0.5.0",
   "type": "module",
   "license": "AGPL-3.0-or-later",
+  "description": "Install, configure and run mods on the DJI Goggles 3 over USB",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tinkerglass-org/tinkerglass.git"
+  },
   "engines": {
     "node": ">=24"
   },
@@ -15,7 +20,7 @@
   },
   "packageManager": "pnpm@12.23.0",
   "scripts": {
-    "tg": "node host/cli/src/main.ts",
+    "tg": "node bin/tg.js",
     "test": "tsx --test --test-force-exit --import=./host/leftovers.ts \"host/**/*.test.ts\" \"device/**/*.test.ts\" \"mods/**/*.test.ts\"",
     "typecheck": "tsc -p tsconfig.json"
   },
@@ -27,6 +32,7 @@
     "@types/node": "^26.6.11",
     "@types/semver": "^7.7.0",
     "@types/w3c-web-usb": "^1.0.14",
+    "esbuild": "^0.28.2",
     "svelte": "^5.59.2",
     "svelte-check": "^4.7.8",
     "ts-proto": "2.23.9",
@@ -44,10 +50,12 @@
     "@yume-chan/stream-extra": "^2.6.1",
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",
+    "commander": "^15.1.0",
     "fflate": "^0.8.3",
     "semver": "^7.7.2"
   },
   "optionalDependencies": {
+    "koffi": "^3.5.0",
     "usb": "^2.19.2"
   }
 }

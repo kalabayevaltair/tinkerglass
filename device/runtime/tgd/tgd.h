@@ -20,14 +20,23 @@
 /* Print {"ok":false,"error":...} and return 1. */
 int tgd_fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
+/* The status as the control protocol has it (TgdStatus); error set when the state is not
+ * readable from this domain (state.c). */
+struct _tinkerglass_control_v1_TgdStatus;
+void tgd_status_fill(struct _tinkerglass_control_v1_TgdStatus *st);
+/* "boot" or "start" for a SessionMode, as run/session has it; "" for none. */
+const char *tgd_session_mode(int mode);
 /* Load the index of the current version. 0 ok. */
 int tgd_load_current(idx_t *x, char *err, int errlen);
 /* Name of the directory `current` points to (no path), "" if there is none. -1 if unreadable. */
 int tgd_current_dir(char *out, int n);
+/* The installed version's directory as a real path; -1 when nothing is installed. */
+int tgd_version_path(char *out, size_t n);
 /* Build properties joined, for the "build changed since install" check. */
 void tgd_build_id(char *out, int n);
-/* 1 while the vendor root is the RAM install tmpfs (install.c). */
+/* 1 while the vendor root is the RAM install tmpfs (state.c). */
 int tgd_is_ram(void);
+/* The lock between an install and a session that picks its version: a descriptor, -1 on error. */
 int tgd_lock_vendor(int flags);
 int tgd_session_healthy(const char *dir);
 /* Ask a running session to stop and wait. 0 when stopped (or none ran). */
@@ -73,10 +82,13 @@ void cores_term_link(tgd_cores *s);  /* the link only: before the menu's apps ar
 void cores_finish(tgd_cores *s);  /* wait, kill what is left, run the IMU stopper if needed (bounded) */
 int cores_is_core(const char *base);  /* a core process' binary name (not an app of the menu) */
 
-int cmd_session(int boot, int detach);
-/* selinux.c: 0 when the kernel is permissive now, -1 (logged) otherwise */
-int selinux_boot_permissive(void);
-int cmd_commit(const char *stage, int ram);
+int cmd_session(int boot, int detach, int handover);
+/* selinux.c: clear the kernel's enforce flag (`tgd boot`, the host's server over ADB); `who` names
+ * the caller in the log (component and prefix). 0 when the write was done, -1 (logged) when no known address matched. */
+int selinux_permissive(const char *comp, const char *who);
+/* 1 enforcing, 0 permissive, -1 unknown (selinux.c) */
+int selinux_enforcing(void);
+int cmd_commit(const char *stage, int ram, const char *id);
 int cmd_finalize(const char *expect, const char *id, int arm);
 /* arm/disarm boot start; -1 with err */
 int tgd_arm(int on, char *err, size_t n);

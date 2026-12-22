@@ -1060,6 +1060,8 @@ const APP_LOG =
   "2026-12-06T05:30:00.000Z I stream[12] first line\n" +
   "2026-12-06T05:30:01.000Z W stream[12] second line\n" +
   "2026-12-06T05:30:02.000Z E menu[9] third line\n";
+// by message: the console logs lines of its own, and their time can be any
+const fromAppLog = (i: { label: string }) => /: (first|second|third) line$/.test(i.label);
 
 test("a palette with light accent ink keeps warning and error tags in their original dark ink", () => {
   const r = withMenu();
@@ -1126,7 +1128,7 @@ test("Logs: warnings and errors by default, each level in its own colour", () =>
   writeFileSync(join(r, "data/tinkerglass/log/tinkerglass.log"), APP_LOG);
   const s = last(r, LOGS);
   assert.deepEqual(of(s, K.FILTER).map((i) => i.label), ["All logs", "Warnings + errors", "All mods"]);
-  assert.deepEqual(of(s, K.LOG).filter((i) => i.value.startsWith("05:30")).map((i) => i.label), ["menu: third line", "stream: second line"]);
+  assert.deepEqual(of(s, K.LOG).filter(fromAppLog).map((i) => i.label), ["menu: third line", "stream: second line"]);
   const dir = mkdtempSync(join(TMP, "frames-"));
   run(r, `${LOGS},BACK,BACK`, join(dir, "logs-%02d.ppm"));
   const frame = lastFrame(dir, "logs-");
@@ -1141,7 +1143,7 @@ test("Logs filters: level steps, the mod filter lists the components, sources sw
   writeFileSync(join(runDir(r, "stream"), "bridge.log"), "1700000000 listening on 47800\n");
   const all = last(r, `${LOGS},RIGHT,OK,UP,OK`);
   assert.deepEqual(of(all, K.FILTER).map((i) => i.label), ["All logs", "All levels", "All mods"]);
-  assert.deepEqual(of(all, K.LOG).filter((i) => i.value.startsWith("05:30")).map((i) => [i.label, i.value]),
+  assert.deepEqual(of(all, K.LOG).filter(fromAppLog).map((i) => [i.label, i.value]),
     [["menu: third line", "05:30:02"], ["stream: second line", "05:30:01"], ["stream: first line", "05:30:00"]], "newest first");
   assert.deepEqual(of(last(r, `${LOGS},RIGHT,OK,DOWN,OK`), K.LOG).map((i) => i.label), ["menu: third line"], "Errors only");
   // the mod dropdown lists the components seen, stream first; its lines lose the prefix

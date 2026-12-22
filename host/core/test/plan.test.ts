@@ -159,6 +159,27 @@ test("plan: loader first, core in fixed order, the boot rc in every version", as
   assert.match(armed.index, /^boot_rc boot\.rc$/m);
 });
 
+test("plan: every selected mod's mod.json in manifests/, core ones too, compact and in the index", async () => {
+  const b = await fixture();
+  const p = await makePlan(b, { mods: ["pcdisplay"], bootStart: false }, null);
+  const manifests = p.files.filter((f) => f.path.startsWith(`${device.files.manifests}/`));
+  assert.deepEqual(manifests.map((f) => f.path).sort(), p.mods.map((m) => `${device.files.manifests}/${m.manifest.id}.json`).sort());
+  assert.ok(p.mods.some((m) => m.manifest.id.startsWith("core.")), "the fixture selects core modules");
+  for (const f of manifests) {
+    const m = p.mods.find((x) => f.path.endsWith(`/${x.manifest.id}.json`))!;
+    assert.equal(new TextDecoder().decode(f.data), JSON.stringify(m.manifest));
+    assert.match(p.index, new RegExp(`^file ${f.path} 0644 file ${f.entry.sha256} ${f.data.length}$`, "m"));
+  }
+});
+
+test("a mod.json longer than the goggles keep for get_manifest is refused", () => {
+  const base = { schema: 2, id: "xy", name: "x", version: "1", summary: "s", build: { preload: { src: ["a.c"] } } };
+  const empty = JSON.stringify({ ...base, description: "" }).length;
+  const sized = (n: number) => ({ ...base, description: "d".repeat(n - empty) });
+  assert.equal(JSON.stringify(validateManifest(sized(device.limits.mod_manifest_max))).length, device.limits.mod_manifest_max, "exactly the limit");
+  assert.throws(() => validateManifest(sized(device.limits.mod_manifest_max + 1)), /bytes as compact JSON, more than the \d+ the goggles keep/);
+});
+
 test("tgd accepts the index the planner writes (TS ↔ C contract)", async () => {
   const b = await fixture();
   const p = await makePlan(b, { mods: ["pcdisplay", "background"], bootStart: true }, null);
@@ -171,7 +192,8 @@ test("tgd accepts the index the planner writes (TS ↔ C contract)", async () =>
   writeFileSync(join(stage, "index"), p.index);
   mkdirSync(join(root, "vendor/etc"), { recursive: true });   // stock, like on the goggles
   const r = spawnSync(TGD, ["commit", "/data/tinkerglass/stage"], { env: { ...process.env, TG_ROOT: root }, encoding: "utf8" });
-  assert.match(r.stdout, /"ok":true/, r.stdout + r.stderr);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /^installed v/);
   assert.equal(readlinkSync(join(root, "vendor/tinkerglass/current")), p.dir);
 });
 
@@ -184,7 +206,7 @@ test("config text round trip", () => {
   assert.equal(t, "on=1\nmode=b\n");
   assert.deepEqual(parseConfig(m, t), { on: true, mode: "b" });
   assert.throws(() => validateManifest({ ...m, build: {} }), /build/);
-  assert.throws(() => validateManifest({ ...m, build: { preload: { src: ["a.c"], use: ["usbvideo"] } } }), /preload cannot use SDK libraries/);
+  assert.throws(() => validateManifest({ ...m, build: { preload: { src: ["a.c"], use: ["nanopb"] } } }), /preload cannot use SDK libraries/);
 });
 
 test("live settings: validated, and only a change of a non-live key needs a reload", () => {

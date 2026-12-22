@@ -4,7 +4,7 @@
   import { modReleaseUrl, type ModSource } from "#core/mod/source.ts";
   import { maturityLabel, isGitHubSource, safeModLink } from "#web/mod-catalog.ts";
   import Icon from "./Icon.svelte";
-  import type { ModTrust } from "#core/mod/trust.ts";
+  import { isTrusted, trustReason, type ModTrust } from "#core/mod/trust.ts";
   import ModStats from "./ModStats.svelte";
 
   let { manifest, source, tag, stars = null, downloads = null, attestations = null, trust }: {
@@ -26,6 +26,7 @@
   <ModStats {stars} {downloads} {attestations} {trust} />
   {#if sourceUrl}<a class="fact link" href={source && tag ? modReleaseUrl(source, tag) : sourceUrl}>{#if github}<Icon name="github" size={14} />{/if} {github ? "GitHub" : "Source"} ↗</a>{/if}
   {#if maturity !== "stable"}<span class="fact warn">{maturityLabel(maturity)}</span>{/if}
+  {#if trust && !isTrusted(trust)}<span class="fact bad" title={trustReason(trust, attestations)}>Untrusted</span>{/if}
 </div>
 
 <style>
@@ -33,6 +34,7 @@
   .fact { display: inline-flex; align-items: center; gap: 4px; padding: 4px 9px; border-radius: 6px; background: var(--surface-2);
     color: var(--muted); font-size: 12px; font-weight: 600; }
   .fact.warn { background: var(--warn-soft); color: var(--warn); }
+  .fact.bad { background: var(--bad-soft); color: var(--bad); }
   .link { color: var(--accent); text-decoration: none; }
   .link:hover { text-decoration: underline; }
 </style>

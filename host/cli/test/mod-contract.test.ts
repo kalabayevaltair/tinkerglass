@@ -44,9 +44,23 @@ test("a string that is not printable ASCII is refused: it would not be a C strin
 });
 
 test("the schema refuses nested objects and odd names", () => {
-  assert.throws(() => genModHeader("my_mod", { block: { key: { nested: 1 } } }), /contract.json/);
+  assert.throws(() => genModHeader("my_mod", { block: { key: { zv902: { nested: 1 } } } }), /contract.json/);
   assert.throws(() => genModHeader("my_mod", { Block: { key: 1 } }), /contract.json/);
   assert.throws(() => genModHeader("my_mod", { block: 1 }), /contract.json/);
+});
+
+test("a value can map platform IDs; the target platform's value is emitted", () => {
+  const contract = { block: { key: { zv902: 1, zv300: 2 }, name: { zv902: "a", zv300: "b" }, arr: { zv902: [1, 2], zv300: [3, 4, 5] } } };
+  const h902 = genModHeader("my_mod", contract, "zv902");
+  assert.match(h902, /^#define TG_BLOCK_KEY 1$/m);
+  assert.match(h902, /^#define TG_BLOCK_NAME "a"$/m);
+  assert.match(h902, /^#define TG_BLOCK_ARR_COUNT 2$/m);
+  const h300 = genModHeader("my_mod", contract, "zv300");
+  assert.match(h300, /^#define TG_BLOCK_KEY 2$/m);
+  assert.match(h300, /^#define TG_BLOCK_NAME "b"$/m);
+  assert.match(h300, /^#define TG_BLOCK_ARR_COUNT 3$/m);
+  assert.match(h300, /^#define TG_BLOCK_ARR \{ 3, 4, 5 \}$/m);
+  assert.throws(() => genModHeader("my_mod", { block: { key: { zv902: 1 } } }, "zv300"), /has no value for platform zv300/);
 });
 
 test("genMod writes the header into the mod's gen/ and reports drift in check mode", () => {
@@ -67,7 +81,7 @@ const modId = (dir: string) => (JSON.parse(readFileSync(join(dir, "mod.json"), "
 test("every tracked mod's committed contract header is current", () => {
   for (const f of globSync("mods/*/contract.json", { cwd: root })) {
     const dir = join(root, dirname(f));
-    for (const g of genMod(dir, modId(dir), true)) assert.equal(g.changed, false, `${basename(dir)}: run ./tg dev build --experimental and commit ${g.path}`);
+    for (const g of genMod(dir, modId(dir), true)) assert.equal(g.changed, false, `${basename(dir)}: run tg dev build --experimental and commit ${g.path}`);
   }
 });
 

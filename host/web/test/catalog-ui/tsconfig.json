@@ -1,0 +1,3 @@
+{
+  "compilerOptions": { "target": "esnext", "module": "esnext", "strict": true, "allowImportingTsExtensions": true, "verbatimModuleSyntax": true }
+}

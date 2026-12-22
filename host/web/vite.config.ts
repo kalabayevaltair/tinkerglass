@@ -8,14 +8,18 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import { buildVersion } from "../cli/src/build.ts";
+import { bundleFileName } from "../core/src/bundle.ts";
+import { KNOWN_PLATFORMS } from "../core/src/contract.ts";
 import { livePanels } from "../cli/src/panel-dev.ts";
 import { modProxy } from "../cli/src/proxy-dev.ts";
 
 const repo = fileURLToPath(new URL("../..", import.meta.url));
-// the mod bundle `tg web` / CI copied in: the app and the service worker accept only this one
-// (site.ts BUNDLE_SHA256), so a page never installs a bundle from another deploy
-const bundle = fileURLToPath(new URL("static/bundle/tinkerglass.zip", import.meta.url));
-const bundleSha256 = existsSync(bundle) ? createHash("sha256").update(readFileSync(bundle)).digest("hex") : "";
+// the mod bundles `tg web` / CI copied in: the app and the service worker accept only these
+// (site.ts BUNDLES), so a page never installs a bundle from another deploy
+const bundles = Object.fromEntries(KNOWN_PLATFORMS.map((platform) => {
+  const path = `bundle/${bundleFileName(platform)}`, file = fileURLToPath(new URL(`static/${path}`, import.meta.url));
+  return [platform, { path, sha256: existsSync(file) ? createHash("sha256").update(readFileSync(file)).digest("hex") : "" }];
+}));
 const base = (process.env.TG_BASE ?? "") as "" | `/${string}`;
 const staticAdapter = adapter({ strict: true, fallback: "fallback.html" });
 
@@ -42,7 +46,7 @@ export default defineConfig({
     }),
   ],
   define: {
-    "import.meta.env.VITE_TG_BUNDLE_SHA256": JSON.stringify(bundleSha256),
+    "import.meta.env.VITE_TG_BUNDLES": JSON.stringify(JSON.stringify(bundles)),
     // the mod bundle's version rule (buildVersion: -dev-/-pr- suffixes), so the footer matches it
     "import.meta.env.VITE_TG_VERSION": JSON.stringify(buildVersion(repo)),
   },

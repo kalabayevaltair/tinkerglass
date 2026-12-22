@@ -55,9 +55,22 @@ void tg_ui_set_style(tg_ui *ui, const tg_style *style) {
     ui->pal_stamp = 0;
 }
 
+uint32_t tg_ui_color(const tg_ui *ui, int role) {
+    if (role < 0 || role >= TG_PAL_COUNT) return 0;
+    return (ui && ui->palette ? ui->palette : &ORIGINAL)->color[role];
+}
+
+int tg_ui_corner(const tg_ui *ui, int radius) {
+    unsigned sq = ui && ui->style ? ui->style->square : 0;
+    return sq >= 100 ? 0 : radius * (int)(100 - sq) / 100;
+}
+
+const tg_style *tg_ui_style(const tg_ui *ui) {
+    return ui ? ui->style : NULL;
+}
+
 static int corner(tg_ui *ui, int r) {
-    unsigned sq = STYLE(square);
-    return sq >= 100 ? 0 : r * (int)(100 - sq) / 100;
+    return tg_ui_corner(ui, r);
 }
 
 /* ---- fonts ------------------------------------------------------------- */
@@ -525,12 +538,13 @@ static void draw_tab(tg_ui *ui, const tg_ui_tab *t, pb r, int active, int rail_f
     else if (!active) edge(ui, r.x, r.y, r.w, r.h, 20, 1, 0x14ffffff, 0);
     tg_icon(ui, t->icon, r.x + 14, r.y + (r.h - 34) / 2, 34, 4, fg);
     int vw = t->value ? tg_ui_text_width(ui, TG_FONT_SMALL, t->value) : 0;
-    int max = r.w - 62 - 16 - (vw ? vw + 12 : 0) - (t->dot ? 24 : 0);
+    int max = r.w - 62 - 16 - (vw ? vw + 12 : 0) - (t->dot ? (vw ? 30 : 24) : 0);
     text_fit(ui, TG_FONT_STRONG, r.x + 62, r.y + (r.h - 48) / 2 + 2, t->label, max, fg);
     if (t->value) {
         int vy = r.y + (r.h - 37) / 2;
-        if (t->dot) dot(ui, r.x + r.w - 14 - vw - 24, vy + 10, t->dot);
-        tg_ui_text(ui, TG_FONT_SMALL, r.x + r.w - 14 - vw, vy, t->value, active && !dim ? fg : C_MUTED);
+        const int vr = r.x + r.w - 14 - (t->dot ? 30 : 0);
+        if (t->dot) dot(ui, r.x + r.w - 14 - 20, vy + 10, t->dot);
+        tg_ui_text(ui, TG_FONT_SMALL, vr - vw, vy + 4, t->value, active && !dim ? fg : C_MUTED);
     } else if (t->dot) {
         dot(ui, r.x + r.w - 30, r.y + (r.h - 20) / 2, t->dot);
     }
@@ -1128,23 +1142,42 @@ static int wrap_lines(tg_ui *ui, int font, const char *text, int max_w, char out
     int lines = 0;
     const char *p = text;
     while (p && *p && lines < 3) {
-        int take = (int)strlen(p);
+        if (*p == '\n') { out[lines++][0] = 0; p++; continue; }
+        const char *nl = strchr(p, '\n');
+        int avail = nl ? (int)(nl - p) : (int)strlen(p);
+        int take = avail > 159 ? 159 : avail;
+        /* never cut inside a character: its bytes are one 0xxxxxxx then 10xxxxxx each */
+        while (take > 1 && ((unsigned char)p[take] & 0xc0) == 0x80) take--;
         char buf[160];
         for (;;) {
-            if (take > 159) take = 159;
             memcpy(buf, p, (size_t)take);
             buf[take] = 0;
-            char *sp = strrchr(buf, ' ');
             if (tg_ui_text_width(ui, font, buf) <= max_w) break;
-            if (!sp) { if (take > 1) take--; else break; continue; }
+            char *sp = strrchr(buf, ' ');
+            if (!sp) {
+                if (take <= 1) break;
+                take--;
+                while (take > 1 && ((unsigned char)p[take] & 0xc0) == 0x80) take--;
+                continue;
+            }
             take = (int)(sp - buf);
             if (take <= 0) break;
         }
-        memcpy(out[lines], buf, (size_t)take + 1);
+        /* one character wider than the line keeps it whole, as fit_bytes does, rather than a byte of it. Only
+         * a complete sequence: a stray continuation byte or a truncated one is one byte, not the rest of the line */
+        if (take == 1) {
+            unsigned char lead = (unsigned char)p[0];
+            int want = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+            int k = 1;
+            while (k < want && k < avail && k < 159 && ((unsigned char)p[k] & 0xc0) == 0x80) k++;
+            if (k == want) take = k;
+        }
+        memcpy(out[lines], p, (size_t)take);
         out[lines][take] = 0;
+        lines++;
         p += take;
         while (*p == ' ') p++;
-        lines++;
+        if (*p == '\n') p++;
     }
     *n = lines;
     return lines;
@@ -1222,13 +1255,18 @@ static int fit_bytes(tg_ui *ui, int font, const char *text, int len, int max_w) 
     return one;
 }
 
-/* All of text, wrapped at spaces where it can and anywhere where it cannot; start[i] and len[i] are
- * line i's bytes. Returns the line count, DETAIL_LINES at most. */
+/* All of text, wrapped at spaces where it can and anywhere where it cannot, and broken at its own
+ * newlines (a paragraph keeps its empty lines); start[i] and len[i] are line i's bytes. Returns the
+ * line count, DETAIL_LINES at most. */
 static int wrap_all(tg_ui *ui, int font, const char *text, int max_w, int *start, int *len) {
     int n = 0, at = 0, total = (int)strlen(text);
     while (at < total && n < DETAIL_LINES) {
-        int take = fit_bytes(ui, font, text + at, total - at, max_w);
-        if (at + take < total) {
+        if (text[at] == '\n') { start[n] = at; len[n++] = 0; at++; continue; }
+        int room = total - at;
+        const char *nl = memchr(text + at, '\n', (size_t)room);
+        int para = nl ? (int)(nl - (text + at)) : room;
+        int take = fit_bytes(ui, font, text + at, para, max_w);
+        if (take < para) {
             int sp = take;
             while (sp > 1 && text[at + sp] != ' ') sp--;
             if (text[at + sp] == ' ' && sp > 0) take = sp;
@@ -1237,6 +1275,7 @@ static int wrap_all(tg_ui *ui, int font, const char *text, int max_w, int *start
         len[n++] = take;
         at += take;
         while (at < total && text[at] == ' ') at++;
+        if (at < total && text[at] == '\n') at++;
     }
     return n;
 }
@@ -1299,7 +1338,7 @@ int tg_ui_detail(tg_ui *ui, const char *title, const char *text, int level) {
         if (k == TG_UI_OK || k == TG_UI_BACK || k == TG_UI_LEFT || k == TG_UI_EXIT) {
             free(base);
             ui_state_modal_end(ui);
-            return k == TG_UI_EXIT ? -1 : 0;
+            return k == TG_UI_EXIT ? -1 : k == TG_UI_OK ? 1 : 0;
         }
     }
 }

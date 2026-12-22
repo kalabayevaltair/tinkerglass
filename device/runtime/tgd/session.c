@@ -6,7 +6,8 @@
  * firmware build unchanged since install, bypass key not held, and fewer than
  * TG_LIMIT_BOOT_ATTEMPTS_MAX starts that never became healthy. Every check
  * runs before any mod code; every "no" leaves the stock UI alone and SELinux
- * enforcing. Then the switch to permissive (selinux.c), or no session at all.
+ * enforcing. Then the switch to permissive (selinux.c), or no session at all; the flat layout
+ * (TG_FLAT) runs enforcing.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -36,11 +37,13 @@ static long tmo(const char *env, long dflt) {
 #define UI_SETTLE_MS tmo("TG_TEST_SETTLE_MS", TG_LIMIT_UI_SETTLE_S * 1000L)
 #define BYPASS_POLL_MS tmo("TG_TEST_BYPASS_MS", TG_LIMIT_BYPASS_POLL_MS)
 #define RESPAWN_MS tmo("TG_TEST_RESPAWN_MS", 2000)
+#define STOCK_UI_WAIT_MS tmo("TG_TEST_STOCK_WAIT_MS", TG_LIMIT_STOCK_UI_WAIT_S * 1000L)
 #else
 #define HEALTH_CHECK_MS (TG_LIMIT_HEALTH_CHECK_S * 1000L)
 #define UI_SETTLE_MS (TG_LIMIT_UI_SETTLE_S * 1000L)
 #define BYPASS_POLL_MS TG_LIMIT_BYPASS_POLL_MS
 #define RESPAWN_MS 2000
+#define STOCK_UI_WAIT_MS (TG_LIMIT_STOCK_UI_WAIT_S * 1000L)
 #endif
 
 static volatile sig_atomic_t g_term;
@@ -81,12 +84,18 @@ static void boot_ok(const char *what) {
     set_last_boot(what);
 }
 
+static int g_lock_held;  /* another session holds session.lock: the screen is its, not ours to restore */
+
 static int acquire_lock(void) {
     char p[TGC_PATH_MAX];
     runf(p, sizeof p, "session.lock");
     int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) return -1;
-    if (flock(fd, LOCK_EX | LOCK_NB) < 0) { close(fd); return -1; }
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        g_lock_held = errno == EWOULDBLOCK;
+        close(fd);
+        return -1;
+    }
     return fd;   /* held for the life of the session */
 }
 
@@ -147,6 +156,15 @@ static void clear_child_files(void) {
 
 /* "mods/<id>/..." → id, "core/<n>.so" → core.<n>, loader → loader */
 static void mod_of_path(const char *path, char *out, size_t n) {
+#ifdef TG_FLAT
+    /* by its name in /vendor (host/core/src/flat.ts, flatLibName) */
+    const char *f = strstr(path, TG_FLAT_PREFIX);
+    size_t l = f ? strcspn(f + strlen(TG_FLAT_PREFIX), ". ") : 0;
+    if (!l) { snprintf(out, n, "unknown"); return; }
+    f += strlen(TG_FLAT_PREFIX);
+    if (!strncmp(f, "core_", 5)) snprintf(out, n, "core.%.*s", (int)l - 5, f + 5);
+    else snprintf(out, n, "%.*s", (int)l, f);
+#else
     const char *s = strstr(path, "/mods/");
     if (s) {
         s += 6;
@@ -163,6 +181,7 @@ static void mod_of_path(const char *path, char *out, size_t n) {
     }
     if (strstr(path, TG_FILE_LOADER)) { snprintf(out, n, "loader"); return; }
     snprintf(out, n, "unknown");
+#endif
 }
 
 /* Most likely culprit of a death: the module whose init was running, else the
@@ -272,10 +291,18 @@ static int is_zombie(pid_t pid) {
     const char *c = strrchr(st, ')');
     return c && c[1] == ' ' && (c[2] == 'Z' || c[2] == 'X');
 }
-static void stop_apps(void) {
+/* The name of a program of the install, NULL for any other. */
+static const char *own_program(const char *exe) {
     char root[TGC_PATH_MAX];
-    tgc_path(root, sizeof root, TG_PATH_VENDOR_ROOT);
-    size_t rl = strlen(root);
+#ifdef TG_FLAT
+    P(root, TG_FLAT_PREFIX);
+    return strncmp(exe, root, strlen(root)) ? NULL : exe + strlen(root);
+#else
+    P(root, TG_PATH_VENDOR_ROOT);
+    return strncmp(exe, root, strlen(root)) || exe[strlen(root)] != '/' ? NULL : strrchr(exe, '/') + 1;
+#endif
+}
+static void stop_apps(void) {
     pid_t pids[MAX_APPS];
     int n = 0;
     DIR *d = opendir("/proc");
@@ -290,8 +317,8 @@ static void stop_apps(void) {
         ssize_t k = readlink(p, exe, sizeof exe - 1);
         if (k <= 0) continue;
         exe[k] = 0;
-        if (strncmp(exe, root, rl) || exe[rl] != '/') continue;
-        const char *base = strrchr(exe, '/') + 1;
+        const char *base = own_program(exe);
+        if (!base) continue;
         /* tg-usbd belongs to init and outlives sessions: restarting it unbinds USB (usb.c) */
         if (!strncmp(base, "tgd", 3) || cores_is_core(base) || !strcmp(base, strrchr("/" TG_FILE_USBD, '/') + 1)) continue;
         tgc_log('I', "tgd", "stopping %s (pid %d), started from the menu", base, (int)pid);
@@ -348,8 +375,9 @@ static void kill_leftover_ui(void) {
 /* Age of the running stock UI in ms, -1 if none or unknown. */
 static long stock_ui_age_ms(void) {
 #ifdef TG_HOST
+    char p[TGC_PATH_MAX];
     const char *v = getenv("TG_TEST_STOCK_AGE_MS");
-    return v ? atol(v) : -1;
+    return tgc_read_long(tgc_path(p, sizeof p, "/stock_age"), v ? atol(v) : -1);
 #else
     long age = -1;
     DIR *d = opendir("/proc");
@@ -370,13 +398,22 @@ static long stock_ui_age_ms(void) {
 #endif
 }
 
-/* Stop the stock UI for the modded one. 1 (stock UI untouched) when a stop is requested while
- * it settles: a host that starts and then stops right away (the app's Stop while the mods are
- * starting) must not get the stock UI stopped, a modded UI started and, after that one has
- * settled too, the stock UI back (half a minute of a dark or changing screen). */
+/* Stop the stock UI for the modded one. -1 when there is none to take over from. 1 (stock UI
+ * untouched) when a stop is requested while it settles: a host that starts and then stops right
+ * away (the app's Stop while the mods are starting) must not get the stock UI stopped, a modded UI
+ * started and, after that one has settled too, the stock UI back (half a minute of a dark or
+ * changing screen). */
 static int stop_stock(void) {
     char st[32];
     long age = stock_ui_age_ms();
+#ifdef TG_LIMIT_STOCK_UI_WAIT_S
+    for (long t = 0; age < 0; t += 200) {
+        if (stop_requested()) return 1;
+        if (t >= STOCK_UI_WAIT_MS) return -1;
+        tgc_sleep_ms(200);
+        age = stock_ui_age_ms();
+    }
+#endif
     if (age >= 0 && age < UI_SETTLE_MS) {
         tgc_log('I', "tgd", "the stock UI started %ld ms ago; waiting %ld ms before stopping it", age,
                 (long)UI_SETTLE_MS - age);
@@ -409,6 +446,9 @@ static pid_t spawn_ui(const char *preload, int expected) {
     signal(SIGTERM, SIG_DFL);
     setenv("LD_PRELOAD", preload, 1);
     setenv("TG_EXPECT", exp, 1);
+#ifdef TG_FLAT
+    setenv("TG_CURRENT_DIR", TG_PATH_CURRENT, 1);   /* for mods built against an SDK that has it elsewhere */
+#endif
     execl(ui, "dji_glasses", "-g", "-f", (char *)NULL);
     _exit(127);
 }
@@ -416,17 +456,19 @@ static pid_t spawn_ui(const char *preload, int expected) {
 static void write_session(const char *mode, pid_t tgd, pid_t ui, int64_t started, int healthy, const char *real) {
     char p[TGC_PATH_MAX], line[256];
     runf(p, sizeof p, TG_FILE_SESSION);
-    snprintf(line, sizeof line, "mode=%s tgd=%d ui=%d started=%lld healthy=%d dir=%s\n", mode, (int)tgd, (int)ui,
-             (long long)started, healthy, strrchr(real, '/') + 1);
+    snprintf(line, sizeof line, TGC_SESSION_FMT "\n", mode, (int)tgd, (int)ui, (long long)started, healthy,
+             strrchr(real, '/') + 1, TG_BUILD_VERSION);
     tgc_write_str(p, line);
 }
 
 int tgd_session_healthy(const char *dir) {
-    char p[TGC_PATH_MAX], line[256], suffix[128];
+    char p[TGC_PATH_MAX], line[256], field[128];
     int supervisor, ui;
     runf(p, sizeof p, TG_FILE_SESSION);
-    snprintf(suffix, sizeof suffix, " healthy=1 dir=%s\n", dir);
-    return tgc_session_running() && tgc_read(p, line, sizeof line) > 0 && strstr(line, suffix) &&
+    snprintf(field, sizeof field, " healthy=1 dir=%s", dir);
+    const char *f = tgc_read(p, line, sizeof line) > 0 ? strstr(line, field) : NULL;
+    char after = f ? f[strlen(field)] : 0;   /* the dir ends there: later fields may follow */
+    return tgc_session_running() && f && (after == ' ' || after == '\n') &&
            sscanf(line, "mode=%*s tgd=%d ui=%d", &supervisor, &ui) == 2 && supervisor > 1 && ui > 1 &&
            !is_zombie(supervisor) && !is_zombie(ui);
 }
@@ -464,7 +506,7 @@ static int daemonize(void) {
         close(fds[1]);
         ssize_t r = read(fds[0], &c, 1);   /* wait until the child left our session */
         (void)r;
-        printf("{\"ok\":true,\"detached\":true,\"pid\":%d}\n", (int)pid);
+        printf("started (pid %d)\n", (int)pid);
         fflush(stdout);
         _exit(0);
     }
@@ -478,15 +520,25 @@ static int daemonize(void) {
     return 0;
 }
 
+/* The new version's tgd is another program than this one: a switch hands the session over to it
+ * (it starts the new version itself) instead of running the new version under this tgd. */
+static int tgd_changes(const char *version_dir) {
+    char next[PATH_MAX], a[65], b[65];
+    snprintf(next, sizeof next, "%s/%s", version_dir, TG_FILE_TGD);
+    return tgc_sha256_file("/proc/self/exe", a, NULL) == 0 && tgc_sha256_file(next, b, NULL) == 0 && strcmp(a, b);
+}
+
 /* LD_PRELOAD and the module count from the resolved current version dir (so an install
  * during the session doesn't change what a respawn loads), and the core processes of that version. */
 static char *load_version(const idx_t *x, int *expected, tgd_cores *cores, char *real, int *pin) {
     char cur[TGC_PATH_MAX];
     tgc_path(cur, sizeof cur, TG_PATH_CURRENT);
     if (!realpath(cur, real)) return NULL;
+#ifndef TG_FLAT
     char dir[96];
     idx_dirname(x, dir, sizeof dir);
     if (strcmp(dir, strrchr(real, '/') + 1)) return NULL;
+#endif
     size_t cap = (size_t)x->npreload * (TGC_PATH_MAX + 1) + 1;
     char *preload = calloc(1, cap);
     if (!preload) return NULL;
@@ -495,14 +547,21 @@ static char *load_version(const idx_t *x, int *expected, tgd_cores *cores, char 
         (*pin = open(index, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)) < 0) { free(preload); return NULL; }
     for (int i = 0; i < x->npreload; i++) {
         size_t l = strlen(preload);
+#ifdef TG_FLAT
+        char lib[TGC_PATH_MAX];
+        snprintf(preload + l, cap - l, "%s%s", i ? ":" : "", P(lib, x->preload[i]));
+#else
         snprintf(preload + l, cap - l, "%s%s/%s", i ? ":" : "", real, x->preload[i]);
+#endif
     }
     *expected = x->npreload - 1;
     cores_setup(cores, real, x);
     return preload;
 }
 
-int cmd_session(int boot, int detach) {
+static int g_ui_taken;   /* the stock UI was stopped for a modded one */
+
+static int session(int boot, int detach, int handover) {
     const char *mode = boot ? "boot" : "start";
     char p[TGC_PATH_MAX], err[300];
 
@@ -588,14 +647,19 @@ int cmd_session(int boot, int detach) {
     if (lock < 0) {
         idx_free(&x);
         if (boot) boot_trigger_ensure();    /* a manual session holds it, retry next boot */
+        if (detach) {                       /* dji_services' channel runs every command twice */
+            tgc_log('I', "tgd", "start: a session is already running");
+            return 0;
+        }
         return boot ? 0 : tgd_fail("a session is already running");
     }
     runf(p, sizeof p, TG_FILE_SESSION);
     if (unlink(p) < 0 && errno != ENOENT) return tgd_fail("cannot clear the previous session report");
-    /* A stop request from before the lock was ours is stale; from here on one is for this
-     * session, also while it still decides or waits for the stock UI (clear_run keeps it). */
+    /* A stop request from before the lock was ours is stale (not in a handover: that one came
+     * during the switch); from here on one is for this session, also while it still decides or
+     * waits for the stock UI (clear_run keeps it). */
     runf(p, sizeof p, TG_FILE_STOP_REQ);
-    unlink(p);
+    if (!handover) unlink(p);
     runf(p, sizeof p, TG_FILE_POWER_REQ);
     unlink(p);
 
@@ -661,8 +725,9 @@ int cmd_session(int boot, int detach) {
         tgc_log('E', "tgd", "%s: cannot resolve %s", mode, TG_PATH_CURRENT);
         return boot ? 0 : tgd_fail("cannot resolve current version");
     }
+#ifndef TG_FLAT
     /* every boot gate has passed: permissive from here, or no session */
-    if (boot && selinux_boot_permissive() < 0) {
+    if (boot && selinux_permissive("tgd", "boot") < 0) {
         /* counts as a failed start: a switch that cannot succeed fails on every boot, and the
          * ladder pauses boot start after that like after any other failed start */
         tgc_log('W', "tgd", "boot: SELinux switch failed, stock UI");
@@ -671,25 +736,28 @@ int cmd_session(int boot, int detach) {
         close(lock);
         return 0;
     }
+#endif
 
     if (!detach && !boot) {
         /* foreground start from a shell: report before blocking */
-        printf("{\"ok\":true,\"started\":true}\n");
+        printf("started\n");
         fflush(stdout);
     }
 
     clear_run();
     tgc_log('I', "tgd", "%s: starting dji_glasses with %d module(s)", mode, expected);
-    if (stop_stock()) {
+    int kept = stop_stock();
+    if (kept) {
         /* stopped before anything was taken over: the stock UI simply stays */
         runf(p, sizeof p, TG_FILE_STOP_REQ);
         unlink(p);
-        tgc_log('I', "tgd", "%s: stop requested before the stock UI was stopped; it stays", mode);
+        if (kept > 0) tgc_log('I', "tgd", "%s: stop requested before the stock UI was stopped; it stays", mode);
+        else tgc_log('W', "tgd", "%s: no stock UI to take over from", mode);
         if (boot && boot_attempts >= 0) {
             statef(p, sizeof p, TG_FILE_ATTEMPTS);
             if (tgc_write_long(p, boot_attempts) < 0)    /* nothing ran: not an attempt */
                 tgc_log('E', "tgd", "boot: cannot give the attempt back; this boot counts as one");
-            set_last_boot("stopped before the start");
+            set_last_boot(kept > 0 ? "stopped before the start" : "skipped: the stock UI did not start");
         }
         if (boot && !g_term) usb_mode_start();   /* the USB mode does not depend on the mods */
         free(preload);
@@ -705,6 +773,7 @@ int cmd_session(int boot, int detach) {
      * failure after that falls back to stock but does not count: a panic, a hang or a power cut
      * then no longer pauses boot start, but each boot runs long enough to turn tinkerglass off. */
     int attempt = boot;
+    g_ui_taken = 1;
     pid_t child = spawn_ui(preload, expected);
     started = tgc_mono_ms();
     write_session(mode, self, child, tgc_now_ms(), 0, real);
@@ -745,7 +814,8 @@ int cmd_session(int boot, int detach) {
         }
         /* switch (a host installed a new version while this session ran): the new version's
          * UI, hub and apps, without the stock UI in between, so no stock UI has to settle
-         * first. tgd itself stays this one until the next start. */
+         * first. When tgd itself changed, this process becomes the new version's tgd (exec, same
+         * pid, init's service or the detached start alike) and that one starts the session. */
         runf(p, sizeof p, TG_FILE_SWITCH_REQ);
         int selecting = -1;
         if (tgc_exists(p)) {
@@ -788,6 +858,19 @@ int cmd_session(int boot, int detach) {
             /* the boot itself went fine; what follows is a host's update */
             if (attempt) boot_ok("ok (updated from a host)");
             attempt = 0;
+            if (tgd_changes(nreal)) {
+                char next[PATH_MAX];
+                snprintf(next, sizeof next, "%s/%s", nreal, TG_FILE_TGD);
+                tgc_log('I', "tgd", "%s: tgd changed: handing the session over to %s's", mode, strrchr(nreal, '/') + 1);
+                /* the session lock and the version pins are close-on-exec: the new tgd takes them anew */
+                execl(next, "tgd", "start", "--handover", (char *)NULL);
+                tgc_log('E', "tgd", "%s: cannot run the new tgd (%s); leaving this session stopped", mode, strerror(errno));
+                free(npre);
+                close(npin);
+                restore_stock("cannot run the new tgd");
+                rc = 1;
+                break;
+            }
             mode = "start";
             free(preload);
             close(pin);
@@ -888,5 +971,15 @@ int cmd_session(int boot, int detach) {
     runf(p, sizeof p, TG_FILE_SESSION);
     unlink(p);
     close(lock);
+    return rc;
+}
+
+/* handover: the previous tgd stopped its UI and exec'd this one (the stock UI is not running).
+ * Whatever keeps this session from starting (the kill switch, a stop asked for during the switch,
+ * a failure) must bring the stock UI back, as the old tgd's stop would have; not when a start that
+ * came between took the session lock (its session owns the screen). */
+int cmd_session(int boot, int detach, int handover) {
+    int rc = session(boot, detach, handover);
+    if (handover && !g_ui_taken && !g_lock_held) restore_stock("the handed-over session did not start");
     return rc;
 }

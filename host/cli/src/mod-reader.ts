@@ -3,26 +3,41 @@ import { downloadProxiedMod, modProxyUrl, type ProxiedDownloadOptions } from "..
 import { githubModSource, type ModSource } from "../../core/src/mod/source.ts";
 import { assessTrust, githubMaintainers, isTrusted, TRUST_POLICY, untrustedError } from "../../core/src/mod/trust.ts";
 import { attestationsOf, makeForge } from "../../proxy/src/forge.ts";
-import type { Args } from "./registry.ts";
+import type { Command } from "commander";
 
-export function modSelection(a: Args): { id: string; tag: string; sha256: string } | undefined {
-  const id = a.flags.get("id"), tag = a.flags.get("tag"), sha256 = a.flags.get("sha256");
+/** `--mod-proxy` and `--allow-untrusted`: where a mod release is read from and whether its trust is checked. */
+export interface ModSourceOpts { modProxy?: string; allowUntrusted?: boolean }
+
+export function modSourceOptions(c: Command): Command {
+  return c
+    .option("--mod-proxy <url>", "read through this running mod proxy")
+    .option("--allow-untrusted", "accept releases without a verified attestation");
+}
+
+/** `--id`, `--tag` and `--sha256`: one exact mod variant. */
+export interface ModVariantOpts { id?: string; tag?: string; sha256?: string }
+
+export function modVariantOptions(c: Command): Command {
+  return c
+    .option("--id <id>", "mod ID of the variant (with --tag and --sha256)")
+    .option("--tag <tag>", "release tag of the variant (with --id and --sha256)")
+    .option("--sha256 <digest>", "archive SHA-256 of the variant (with --id and --tag)");
+}
+
+export function modSelection({ id, tag, sha256 }: ModVariantOpts): { id: string; tag: string; sha256: string } | undefined {
   if (id === undefined && tag === undefined && sha256 === undefined) return undefined;
-  if (typeof id !== "string" || !/^[a-z][a-z0-9_]{1,31}$/.test(id) ||
-      typeof tag !== "string" || !/^v?\d[0-9A-Za-z.+-]{0,63}$/.test(tag) ||
-      typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256))
+  if (id === undefined || !/^[a-z][a-z0-9_]{1,31}$/.test(id) ||
+      tag === undefined || !/^v?\d[0-9A-Za-z.+-]{0,63}$/.test(tag) ||
+      sha256 === undefined || !/^[0-9a-f]{64}$/.test(sha256))
     throw new Error("--id, --tag and --sha256 must specify one exact mod variant");
   return { id, tag, sha256 };
 }
 
-export function modReader(a: Args) {
-  const value = a.flags.get("mod-proxy");
-  if (value === true || value === "") throw new Error("--mod-proxy needs a URL");
-  const proxy = value ? modProxyUrl(value) : undefined;
-  if (typeof a.flags.get("allow-untrusted") === "string") throw new Error("--allow-untrusted takes no value");
-  const allowUntrusted = a.flags.has("allow-untrusted");
+export function modReader({ modProxy, allowUntrusted = false }: ModSourceOpts) {
+  const proxy = modProxy ? modProxyUrl(modProxy) : undefined;
   return (source: ModSource, tag?: string, variant?: { id?: string; sha256?: string;
     installed?: ProxiedDownloadOptions["installed"]; compatibility?: ProxiedDownloadOptions["compatibility"] }) => {
+    const choice = { ...(variant?.sha256 ? { sha256: variant.sha256 } : {}), ...(variant?.compatibility ? { platform: variant.compatibility.platform } : {}) };
     const token = process.env.TG_PROXY_TOKEN_GITHUB_COM || process.env.GITHUB_TOKEN;
     if (proxy) return downloadProxiedMod(proxy, source, tag, {
       allowUntrusted, ...(variant?.id ? { modId: variant.id } : {}), ...(variant?.sha256 ? { sha256: variant.sha256 } : {}),
@@ -47,7 +62,7 @@ export function modReader(a: Args) {
       }
       return release;
     };
-    if (!token) return fetchPublicMod(github, fetch, tag).then(checkSelection);
+    if (!token) return fetchPublicMod(github, fetch, tag, choice).then(checkSelection);
     const headers = { Authorization: `Bearer ${token}` };
     return fetchGitHubMod(github, {
       repository: (repo) => fetch(`https://api.github.com/repos/${repo.owner}/${repo.repo}`, {
@@ -71,6 +86,6 @@ export function modReader(a: Args) {
         return fetch(url, { credentials: "omit", redirect: "error" });
       },
       allowApiAsset: true,
-    }, tag).then(checkSelection);
+    }, tag, choice).then(checkSelection);
   };
 }

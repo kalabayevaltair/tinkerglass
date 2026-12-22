@@ -1,26 +1,42 @@
 // `tg network`: the network mod's settings from the command line, checked as the goggles' program checks them
 // (mods/network/web/settings.ts); the password is shown only when asked for.
-import { AP_ADDRESS, apChannel, bandOf, BANDS, CHANNELS_5G, FALLBACK_COUNTRY, FIELDS, fromConfig, invalid, LIMITS, MODES, problems, pskState, type Band, type Mode, type Network } from "../../../mods/network/web/settings.ts";
+import { Option, type Command } from "commander";
+import { allowEmpty } from "./registry.ts";
+import { AP_ADDRESS, apChannel, bandOf, BANDS, CHANNELS_5G, FALLBACK_COUNTRY, FIELDS, fromConfig, invalid, LIMITS, MODES, problems, pskState, type Band, type Field, type Mode, type Network } from "../../../mods/network/web/settings.ts";
 
-/** Flags the command takes besides the settings. */
-const OTHER = ["show-psk", "json", "serial"];
+/** The settings the command line gives, by field. */
+export type NetworkFlags = Partial<Record<Field, string>>;
 
-/** The settings the flags change, checked; an unknown flag or a stray word is refused rather than ignored (a
- *  mistyped password flag must not look like it worked; `--serial S` would leave S a word and the serial unset). */
-export function networkChanges(flags: Map<string, string | true>, pos: string[] = []): Partial<Network> {
-  // the word itself is not repeated: `--psk secret` puts the password there
-  if (pos.length) throw new Error(`unexpected word after the flags: they take their value with = (--ssid=NAME, --psk=PASSWORD, --serial=SERIAL)`);
-  // before unknown flags are named: `--psk --my-pass` parses as a bare --psk and a flag that is the password
-  for (const field of ["psk", "ap_psk"])
-    if (flags.get(field) === true) throw new Error(`--${field} needs a value: --${field}=PASSWORD, or --${field}= for an open network`);
-  for (const k of flags.keys()) if (!(FIELDS as readonly string[]).includes(k) && !OTHER.includes(k)) throw new Error(`unknown flag --${k}`);
+const FIELD_HELP: Record<Field, string> = {
+  mode: `${MODES.join(" or ")}`,
+  ssid: "name of the Wi-Fi network to join",
+  psk: "password of the network to join (empty: an open network)",
+  ap_ssid: "name of the goggles' hotspot",
+  ap_psk: "password of the hotspot (empty: an open network)",
+  hotspot_5g: "on or off",
+  channel: `hotspot channel on 2.4 GHz, ${LIMITS.channelMin}..${LIMITS.channelMax}`,
+  channel_5g: `hotspot channel on 5 GHz, ${CHANNELS_5G.join(", ")}, or off`,
+  band: BANDS.join(", "),
+  country: "two-letter country code of the 5 GHz hotspot",
+};
+
+/** One option for each setting; their values are checked by `networkChanges`. */
+export function networkOptions(c: Command): Command {
+  for (const f of FIELDS) {
+    const o = new Option(`--${f} <value>`, FIELD_HELP[f]);
+    c.addOption(invalid(f, "") === null ? allowEmpty(o) : o);   // an empty password is an open network
+  }
+  return c;
+}
+
+/** The settings the options change, checked. */
+export function networkChanges(flags: NetworkFlags): Partial<Network> {
   const out: Partial<Network> = {};
   for (const field of FIELDS) {
-    const v = flags.get(field);
+    const v = flags[field];
     if (v === undefined) continue;
-    if (v === true) throw new Error(`--${field} needs a value`);
     if (field === "channel_5g" && v === "off") {
-      if (flags.has("hotspot_5g") && out.hotspot_5g) throw new Error("--channel_5g=off conflicts with --hotspot_5g=on");
+      if (flags.hotspot_5g !== undefined && out.hotspot_5g) throw new Error("--channel_5g=off conflicts with --hotspot_5g=on");
       out.hotspot_5g = false;
       continue;
     }
@@ -82,5 +98,3 @@ export function networkJson(n: Network, showPsk: boolean) {
   const { psk, ap_psk, ...rest } = n;
   return { ...rest, pskState: pskState(ap_psk), ...(showPsk ? { psk, ap_psk } : {}), address: n.mode === "hotspot" ? AP_ADDRESS : null, problems: problems(n) };
 }
-
-export const NETWORK_USAGE = `tg network [--mode=${MODES.join("|")}] [--ssid=JOIN_NAME] [--psk=JOIN_PASSWORD] [--ap_ssid=HOTSPOT_NAME] [--ap_psk=HOTSPOT_PASSWORD] [--hotspot_5g=on|off] [--channel=${LIMITS.channelMin}..${LIMITS.channelMax}] [--channel_5g=${CHANNELS_5G.join("|")}] [--band=${BANDS.join("|")}] [--country=CC] [--show-psk]`;

@@ -1,5 +1,5 @@
 // Tests that compile C for this machine. They run where the compiler (and, for device code, a
-// Linux kernel) is here, and are reported as skipped elsewhere, with the reason. `./tg dev test`
+// Linux kernel) is here, and are reported as skipped elsewhere, with the reason. `tg dev test`
 // runs everything: natively where it can, else in the container of host/dev/Dockerfile.
 //
 //   import { linuxC } from "<path>/host/testing.ts";   // device code: Linux APIs
@@ -28,7 +28,7 @@ type Gate = Pick<typeof node, "test" | "describe" | "before" | "after" | "before
 
 function gate(ok: boolean, why: string): Gate {
   if (ok) return node;
-  const skip = `${why}; ./tg dev test runs it`;
+  const skip = `${why}; tg dev test runs it`;
   const skipped = ((name: string) => node.test(name, { skip }, () => {})) as unknown as typeof node.test;
   const none = (() => {}) as unknown as typeof node.before;
   return {

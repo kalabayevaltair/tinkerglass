@@ -14,7 +14,17 @@
 
 /* ---- paths ---------------------------------------------------------------- */
 
-char *tgc_path(char *out, size_t n, const char *abs) {
+static volatile int g_legacy_data;   /* tgc_legacy_data: the data tree is the one of 0.3.0 and older */
+
+static char *map_path(char *out, size_t n, const char *abs, int legacy) {
+    char mapped[TGC_PATH_MAX];
+    size_t l = sizeof TG_PATH_DATA_ROOT - 1;
+    size_t t = sizeof TG_PATH_TMP - 1;       /* the temp folder is the host's, whatever is installed */
+    int tmp = !strncmp(abs, TG_PATH_TMP, t) && (abs[t] == '/' || !abs[t]);
+    if (legacy && !tmp && !strncmp(abs, TG_PATH_DATA_ROOT, l) && (abs[l] == '/' || !abs[l])) {
+        snprintf(mapped, sizeof mapped, "%s%s", TG_PATH_LEGACY_DATA_ROOT, abs + l);
+        abs = mapped;
+    }
 #ifdef TG_HOST
     const char *root = getenv("TG_ROOT");
     if (root && *root && abs[0] == '/' && strncmp(abs, root, strlen(root)) != 0) {
@@ -24,6 +34,36 @@ char *tgc_path(char *out, size_t n, const char *abs) {
 #endif
     snprintf(out, n, "%s", abs);
     return out;
+}
+
+const char *tgc_current_dir(void) {
+    static const char *dir;
+    if (!dir) {
+        const char *env = getenv("TG_CURRENT_DIR");
+        dir = env && *env ? env : TG_PATH_CURRENT;
+    }
+    return dir;
+}
+
+char *tgc_path(char *out, size_t n, const char *abs) {
+    return map_path(out, n, abs, g_legacy_data);
+}
+
+/* The installed index of 0.3.0 and older says "sdk 1"; later SDKs have three numbers. */
+static int legacy_install(void) {
+    char p[TGC_PATH_MAX], head[512];
+    tgc_join(p, sizeof p, TG_PATH_CURRENT, TG_FILE_INDEX);
+    return tgc_read(p, head, sizeof head) > 0 && strstr(head, "\nsdk 1\n") != NULL;
+}
+
+int tgc_legacy_data(void) {
+    char state[TGC_PATH_MAX], old[TGC_PATH_MAX];
+    /* never cleared on the way: the event thread maps paths meanwhile */
+    map_path(state, sizeof state, TG_PATH_STATE, 0);
+    tgc_join(old, sizeof old, TG_PATH_LEGACY_DATA_ROOT, "state");
+    /* both trees after a downgrade or a rollback to 0.3.0: the installed version's */
+    g_legacy_data = tgc_is_dir(old) && (!tgc_is_dir(state) || legacy_install());
+    return g_legacy_data;
 }
 
 char *tgc_join(char *out, size_t n, const char *dir, const char *name) {
@@ -174,6 +214,71 @@ int tgc_copy_file(const char *src, const char *dst, mode_t mode) {
     close(in);
     close(out);
     if (rc < 0) unlink(dst);
+    return rc;
+}
+
+/* ---- the temp folder ------------------------------------------------------ */
+
+int tgc_tmp_fresh_host(const char *dir, const char *name) {
+    char p[TGC_PATH_MAX];
+    struct stat st;
+    if (strncmp(name, "host-", 5)) return 0;
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    if (stat(p, &st) < 0) return 0;
+    long long age = (long long)time(NULL) - (long long)st.st_mtime;
+    return age > -TG_LIMIT_TMP_HOST_FRESH_S && age < TG_LIMIT_TMP_HOST_FRESH_S;   /* either way: the clock may jump */
+}
+
+/* everything in dir except keep (and the lock); a directory on keep's way is emptied, not removed */
+static int empty_but(const char *dir, const char *keep, int top) {
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    int rc = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !strcmp(e->d_name, ".lock")) continue;
+        char p[TGC_PATH_MAX];
+        snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+        size_t l = strlen(p);
+        if (!strcmp(p, keep)) continue;
+        if (!strncmp(keep, p, l) && keep[l] == '/') { if (empty_but(p, keep, 0) < 0) rc = -1; continue; }
+        if (top && tgc_tmp_fresh_host(dir, e->d_name)) continue;
+        if (tgc_rm_rf(p) < 0) rc = -1;
+    }
+    closedir(d);
+    return rc;
+}
+
+static void boot_id(char *out, size_t n) {
+#ifdef TG_HOST
+    const char *t = getenv("TG_TEST_BOOT_ID");
+    if (t) { snprintf(out, n, "%s\n", t); return; }
+#endif
+    if (tgc_read("/proc/sys/kernel/random/boot_id", out, n) < 0) out[0] = 0;
+}
+
+int tgc_tmp_dir(char *out, size_t n) {
+    tgc_path(out, n, TG_PATH_TMP);
+    if (tgc_mkdirs(out, 0755) < 0) return -1;
+    char lock[TGC_PATH_MAX], mark[TGC_PATH_MAX], now[64], was[64], exe[TGC_PATH_MAX];
+    snprintf(lock, sizeof lock, "%s/.lock", out);
+    snprintf(mark, sizeof mark, "%s/.boot", out);
+    boot_id(now, sizeof now);
+    if (!now[0]) return 0;                   /* no boot id: nothing to compare, nothing removed */
+    int fd = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return -1;
+    int rc;
+    while ((rc = flock(fd, LOCK_EX)) < 0 && errno == EINTR) {}
+    if (!rc && (tgc_read(mark, was, sizeof was) < 0 || strcmp(was, now))) {
+        ssize_t k = readlink("/proc/self/exe", exe, sizeof exe - 1);
+        exe[k > 0 ? k : 0] = 0;
+        if (empty_but(out, exe, 1) < 0) tgc_log('W', "tgc", "%s: not everything of the last boot could be removed", out);
+        /* without the marker the next of our programs would empty it again, this boot */
+        if (tgc_write_str(mark, now) < 0) rc = -1;
+    }
+    int e = errno;
+    close(fd);
+    errno = e;
     return rc;
 }
 
@@ -383,21 +488,7 @@ int tgc_sha256_file(const char *path, char hex[65], long long *size) {
     return 0;
 }
 
-/* ---- JSON + validation ---------------------------------------------------- */
-
-void tgc_json_str(FILE *f, const char *s) {
-    if (!s) { fputs("null", f); return; }
-    fputc('"', f);
-    for (; *s; s++) {
-        unsigned char ch = (unsigned char)*s;
-        if (ch == '"' || ch == '\\') { fputc('\\', f); fputc(ch, f); }
-        else if (ch == '\n') fputs("\\n", f);
-        else if (ch == '\t') fputs("\\t", f);
-        else if (ch < 0x20) fprintf(f, "\\u%04x", ch);
-        else fputc(ch, f);
-    }
-    fputc('"', f);
-}
+/* ---- validation ---------------------------------------------------------- */
 
 int tgc_valid_token(const char *s, size_t max) {
     size_t n = 0;
@@ -435,7 +526,7 @@ int tgc_valid_relpath(const char *p) {
 
 static int cfg_schema(char *buf, size_t n) {
     char p[TGC_PATH_MAX], abs[TGC_PATH_MAX];
-    snprintf(abs, sizeof abs, "%s/%s", TG_PATH_CURRENT, TG_FILE_SETTINGS);
+    snprintf(abs, sizeof abs, "%s/%s", tgc_current_dir(), TG_FILE_SETTINGS);
     tgc_path(p, sizeof p, abs);
     return tgc_read(p, buf, n) < 0 ? -1 : 0;
 }
@@ -696,23 +787,3 @@ int tgc_cfg_set(const char *mod, int count, const char *const *keys, const char 
     return rc;
 }
 
-int tgc_cfg_mod_name(const char *mod, char *out, size_t n) {
-    char *buf = malloc(65536);
-    if (n) out[0] = 0;
-    if (!buf) return 0;
-    int found = 0;
-    if (cfg_schema(buf, 65536) == 0) {
-        size_t ml = strlen(mod);
-        for (char *l = buf; l && *l && !found;) {
-            if (!strncmp(l, "mod\t", 4) && !strncmp(l + 4, mod, ml) && l[4 + ml] == '\t') {
-                const char *name = l + 5 + ml;
-                cfg_copy(out, n, name, strcspn(name, "\n"));
-                found = 1;
-            }
-            l = strchr(l, '\n');
-            if (l) l++;
-        }
-    }
-    free(buf);
-    return found;
-}

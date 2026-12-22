@@ -1,12 +1,13 @@
 {
-  "$comment": "Mod proxy values: the public proxy the web app uses by default (./tg web), limits consumed by host/proxy.",
+  "$comment": "Mod proxy values: the public proxy the web app uses by default (tg web), limits consumed by host/proxy.",
   "public_url": "https://api.tinkerglass.org",
   "trusted_github_owner": "tinkerglass-org",
-  "$comment_maintainers": "Maintainers whose attestations count: a GitHub account name (its repositories' workflows, and what its repositories attest) or an email address (a personal Sigstore sign-in with any of its identity providers).",
+  "$comment_maintainers": "Maintainers whose attestations count: a GitHub account name (its repositories' workflows, and what its repositories attest), an email address (a personal Sigstore sign-in with any of its identity providers) or owner/repo (only the vouch statements of that repository's mod-attest.yml workflow on main, as the mod review's /attest makes).",
   "trusted_maintainers": [
     "git@zuim.de",
     "post@steffenvogel.de",
-    "stv0g@0l.de"
+    "stv0g@0l.de",
+    "tinkerglass-org/tinkerglass-mods"
   ],
   "limits": {
     "release_archives": 32,

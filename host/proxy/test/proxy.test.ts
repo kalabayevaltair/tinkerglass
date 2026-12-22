@@ -24,6 +24,7 @@ import {
   CACHE_DELETE_SCOPE, YANKS_WRITE_SCOPE, createAdminToken, readAdminPublicKey, verifyAdminToken,
 } from "../src/admin-auth.ts";
 import { createProxy, type ProxyOptions } from "../src/proxy.ts";
+import { discordNotifier, MAX_AGE_MS, MAX_PENDING } from "../src/notify.ts";
 import { RateLimiter } from "../src/rate-limit.ts";
 import { serveProxy } from "../src/server.ts";
 import { Store } from "../src/store.ts";
@@ -2078,6 +2079,173 @@ test("attestations published by the maintainers' GitHub accounts are stored with
     assert.equal(set.github.error, undefined);
     assert.deepEqual(asked, [`zuim true`, `stv0g true`]);
   } finally { rmSync(h.dir, { recursive: true, force: true }); }
+});
+
+test("discord webhook: new mod, new version and newly trusted mods are announced", async () => {
+  const hook = "https://discord.com/api/webhooks/123/secret-token";
+  const v1 = await archive("1.0.0");
+  const v2 = await archive("1.1.0");
+  const sha1 = await sha256Hex(v1);
+  const posts: { url: string; body: { embeds: { title: string; fields: { name: string; value: string }[] }[] } }[] = [];
+  const releases = { "owner/any-name": [
+    { tag: "v1.1.0", id: 2, assetId: 12, zip: v2 }, { tag: "v1.0.0", id: 1, assetId: 11, zip: v1 }] };
+  const base = github(releases);
+  const h = await harness(releases, {
+    config: { discordWebhookUrl: hook }, maintainers: ["zuim"],
+    fetch: async (input, init) => {
+      if (String(input) !== hook) return base.fetcher(input, init);
+      posts.push({ url: String(input), body: JSON.parse(String(init?.body)) });
+      return new Response(null, { status: 204 });
+    },
+    verifyUpload: async () => ({ verified: true,
+      identity: { issuer: "https://token.actions.githubusercontent.com", repository: "https://github.com/zuim/vouch" } }),
+  });
+  const titles = () => posts.map((p) => p.body.embeds[0].title);
+  try {
+    assert.equal((await h.call(`${REPO}/-/releases/v1.0.0`, { method: "POST" })).status, 200);
+    await h.proxy.close();
+    assert.deepEqual(titles(), ["🆕 New mod alpha"]);
+    assert.equal(posts[0].url, hook);
+    assert.deepEqual(posts[0].body.embeds[0].fields.find((f) => f.name === "Trust")?.value, "no verified attestation");
+    assert.ok(!h.logs.some((l) => l.includes("secret-token")));
+
+    posts.length = 0;
+    const again = h.open();
+    assert.equal((await again.handle(new Request(`${BASE}${REPO}/-/releases/v1.0.0`, { method: "POST" }))).status, 200);
+    assert.equal((await again.handle(new Request(`${BASE}${REPO}/-/releases/v1.1.0`, { method: "POST" }))).status, 200);
+    assert.equal((await again.handle(new Request(`${BASE}${REPO}/-/releases/v1.1.0`, { method: "POST" }))).status, 200);
+    await again.close();
+    assert.deepEqual(titles(), ["📦 alpha v1.1.0"], "a known release again and a repeated version stay quiet");
+
+    posts.length = 0;
+    const last = h.open();
+    const up = (body: unknown) => last.handle(new Request(`${BASE}${attestations(sha1)}`, { method: "POST", body: JSON.stringify(body) }));
+    assert.equal((await up(bundle(sha1, "a"))).status, 200);
+    assert.equal((await up(bundle(sha1, "b"))).status, 200);
+    await last.close();
+    assert.deepEqual(titles(), ["🛡️ alpha v1.0.0 is now trusted"], "only the change from untrusted");
+    assert.equal(posts[0].body.embeds[0].fields.find((f) => f.name === "Trust")?.value, "Trusted by maintainers");
+  } finally { rmSync(h.dir, { recursive: true, force: true }); }
+});
+
+test("discord webhook: a failing webhook does not fail the request; config is validated", async () => {
+  const zip = await archive("1.0.0");
+  const hook = "https://discord.com/api/webhooks/123/token";
+  const releases = { "owner/any-name": [{ tag: "v1.0.0", id: 1, assetId: 11, zip }] };
+  const base = github(releases);
+  const h = await harness(releases, {
+    config: { discordWebhookUrl: hook },
+    fetch: async (input, init) => String(input) === hook ? new Response("no", { status: 500 }) : base.fetcher(input, init),
+  });
+  try {
+    assert.equal((await h.call(`${REPO}/-/releases/v1.0.0`, { method: "POST" })).status, 200);
+    await h.proxy.close();
+    assert.ok(h.logs.some((l) => /discord new-mod .*HTTP 500/.test(l)));
+    assert.ok(!h.logs.some((l) => l.includes("/token")));
+  } finally { rmSync(h.dir, { recursive: true, force: true }); }
+  for (const url of ["http://discord.com/api/webhooks/1/x", "https://example.com/api/webhooks/1/x", 5])
+    assert.throws(() => parseConfig({ discordWebhookUrl: url }), /discordWebhookUrl/);
+  assert.equal(parseConfig({}, { TG_PROXY_DISCORD_WEBHOOK_URL: hook }).discordWebhookUrl, hook);
+  assert.equal(parseConfig({}).discordWebhookUrl, undefined);
+});
+
+test("discord webhook: concurrent uploads announce a trust change once and keep the quota", async () => {
+  const hook = "https://discord.com/api/webhooks/123/token";
+  const zip = await archive("1.0.0");
+  const sha = await sha256Hex(zip);
+  const posts: string[] = [];
+  const releases = { "owner/any-name": [{ tag: "v1.0.0", id: 1, assetId: 11, zip }] };
+  const base = github(releases);
+  const h = await harness(releases, {
+    config: { discordWebhookUrl: hook }, maintainers: ["zuim"],
+    fetch: async (input, init) => {
+      if (String(input) !== hook) return base.fetcher(input, init);
+      posts.push(JSON.parse(String(init?.body)).embeds[0].title);
+      return new Response(null, { status: 204 });
+    },
+    verifyUpload: async () => { await new Promise((resolve) => setTimeout(resolve, 1)); return { verified: true,
+      identity: { issuer: "https://token.actions.githubusercontent.com", repository: "https://github.com/zuim/vouch" } }; },
+  });
+  try {
+    await h.call(`${REPO}/-/releases/v1.0.0`, { method: "POST" });
+    posts.length = 0;
+    const up = (name: string) => h.call(attestations(sha), { method: "POST", body: JSON.stringify(bundle(sha, name)) });
+    const statuses = (await Promise.all(Array.from({ length: 40 }, (_, i) => up(`c${i}`)))).map((r) => r.status);
+    await h.proxy.close();
+    assert.equal(posts.length, 1, "one trust change, one post");
+    assert.equal(statuses.filter((s) => s === 200).length, 32, "the cap holds under concurrency");
+    assert.ok(statuses.every((s) => s === 200 || s === 413));
+  } finally { rmSync(h.dir, { recursive: true, force: true }); }
+});
+
+test("discord webhook: a new release's attestation also announces other owners of the same archive", async () => {
+  const hook = "https://discord.com/api/webhooks/123/token";
+  const zip = await archive("1.0.0");
+  const sha = await sha256Hex(zip);
+  const posts: string[] = [];
+  const releases = { "owner/a": [{ tag: "v1.0.0", id: 1, assetId: 11, zip }], "owner/b": [{ tag: "v1.0.0", id: 2, assetId: 12, zip }] };
+  const base = github(releases);
+  const h = await harness(releases, {
+    config: { discordWebhookUrl: hook }, maintainers: ["zuim"],
+    fetch: async (input, init) => {
+      const url = String(input);
+      if (url === hook) { posts.push(JSON.parse(String(init?.body)).embeds[0].fields.map((f: { value: string }) => f.value).join("|")); return new Response(null, { status: 204 }); }
+      if (/\/owner\/b\/attestations\//.test(url)) return Response.json({ attestations: [{ bundle: bundle(sha, "b") }] });
+      return base.fetcher(input, init);
+    },
+    verifyUpload: async () => ({ verified: true, identity: { issuer: "https://token.actions.githubusercontent.com",
+      repository: "https://github.com/zuim/vouch" } }),
+  });
+  try {
+    await h.call("/repos/github.com/owner/a/-/releases/v1.0.0", { method: "POST" });
+    await h.call("/repos/github.com/owner/b/-/releases/v1.0.0", { method: "POST" });
+    await h.proxy.close();
+    assert.equal(posts.filter((p) => p.startsWith("owner/a")).length, 2, "a: its release, then its trust");
+    assert.equal(posts.filter((p) => p.startsWith("owner/b")).length, 1, "b: only its release, with its trust");
+  } finally { rmSync(h.dir, { recursive: true, force: true }); }
+});
+
+test("discord webhook: private repositories are not announced; the backlog is bounded", async () => {
+  const hook = "https://discord.com/api/webhooks/123/token";
+  const zip = await archive("1.0.0");
+  const posts: string[] = [];
+  const releases = { "owner/any-name": [{ tag: "v1.0.0", id: 1, assetId: 11, zip }] };
+  const base = github(releases);
+  let repoCalls = 0;
+  const h = await harness(releases, {
+    config: { discordWebhookUrl: hook },
+    fetch: async (input, init) => {
+      const url = String(input);
+      if (url === hook) { posts.push(JSON.parse(String(init?.body)).embeds[0].title); return new Response(null, { status: 204 }); }
+      // the release lookup (first request) works with the proxy's token; only an anonymous visitor is turned away
+      if (url === "https://api.github.com/repos/owner/any-name" && ++repoCalls > 1) return new Response("{}", { status: 404 });
+      return base.fetcher(input, init);
+    },
+  });
+  try {
+    await h.call(`${REPO}/-/releases/v1.0.0`, { method: "POST" });
+    await h.proxy.close();
+    assert.deepEqual(posts, []);
+    assert.ok(h.logs.some((l) => /not announcing .* not known to be public/.test(l)));
+  } finally { rmSync(h.dir, { recursive: true, force: true }); }
+
+  const sent: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const logs: string[] = [];
+  let clock = 0;
+  const notifier = discordNotifier({
+    url: hook, now: () => clock, log: (l) => logs.push(l),
+    fetch: async (_, init) => { await gate; sent.push(JSON.parse(String(init?.body)).embeds[0].title); return new Response(null, { status: 204 }); },
+  });
+  const item = (n: number) => ({ kind: "new-version" as const, repo: "o/r", url: "https://github.com/o/r", modId: "m", tag: `v${n}.0.0`, name: "m", trust: "t" });
+  for (let n = 0; n < MAX_PENDING + 10; n++) notifier.send(item(n));
+  assert.equal(logs.filter((l) => /dropped, \d+ announcements are waiting/.test(l)).length, 10 - 1, "one is already in flight");
+  clock += MAX_AGE_MS + 1;
+  release();
+  await notifier.idle();
+  assert.equal(sent.length, 1, "the one in flight; the rest waited too long");
+  assert.equal(logs.filter((l) => /dropped, too old/.test(l)).length, MAX_PENDING);
 });
 
 test("attestations: fetch, dedupe, upload rules, persistence", async () => {

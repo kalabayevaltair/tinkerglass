@@ -6,7 +6,7 @@ import { device } from "../src/contract.ts";
 import { fetchPublicMod } from "../src/github-mod.ts";
 import { validateManifest } from "../src/mod/manifest.ts";
 import { composeMods } from "../src/mod/compose.ts";
-import { MOD_RELEASE_ASSET, readModRelease, writeModRelease, type ModReleaseMeta } from "../src/mod/release.ts";
+import { MOD_RELEASE_ASSET, modReleaseAsset, platformManifests, readModRelease, writeModRelease, type ModReleaseMeta } from "../src/mod/release.ts";
 import { githubModSource } from "../src/mod/source.ts";
 import { makePlan } from "../src/plan.ts";
 
@@ -124,4 +124,49 @@ test("release rejects archives claiming more compressed data than they contain",
     central += 46 + view.getUint16(central + 28, true) + view.getUint16(central + 30, true) + view.getUint16(central + 32, true);
   }
   await assert.rejects(readModRelease(archive, "v1.0.0"), /invalid archive entry sizes/);
+});
+
+test("a mod for two goggles models gets two archives, and each names its own model only", () => {
+  const manifest = validateManifest({
+    schema: 3, id: "alpha", name: "Alpha", version: "1.0.0", summary: "test",
+    platforms: { zv902: "1.0.1600", zv300: "1.0.900" }, sdk: "^1.0.0", build: { preload: { src: ["main.c"] } },
+  });
+  const targets = platformManifests(manifest);
+  assert.deepEqual(targets.map((target) => [modReleaseAsset(target.platform), target.manifest.schema === 3 && target.manifest.platforms]),
+    [["tinkerglass-mod.zip", { zv902: "1.0.1600" }], ["tinkerglass-mod-zv300.zip", { zv300: "1.0.900" }]]);
+  assert.deepEqual(platformManifests(manifest, "zv300").map(({ platform }) => platform), ["zv300"]);
+  assert.throws(() => platformManifests(manifest, "za530"), /does not list platform za530/);
+  assert.throws(() => platformManifests({ ...manifest, platforms: { za530: "1.0.0" } } as never), /cannot build for/);
+});
+
+test("a direct download takes the archive for the goggles, or the one with the digest asked for", async () => {
+  const archives = new Map<string, { id: number; archive: Uint8Array }>();
+  for (const [i, platform] of ["zv902", "zv300"].entries()) {
+    const file = new TextEncoder().encode(platform);
+    const meta: ModReleaseMeta = {
+      schema: 1, sdk: "1.0.0",
+      manifest: validateManifest({ schema: 3, id: "alpha", name: "Alpha", version: "1.0.0", summary: "test",
+        platforms: { [platform]: "1.0.900" }, sdk: "^1.0.0", build: { preload: { src: ["main.c"] } } }),
+      files: [{ path: "mods/alpha/alpha.so", size: file.length, sha256: await sha256Hex(file), mode: "0644", label: "lib" }],
+    };
+    archives.set(modReleaseAsset(platform), { id: 42 + i, archive: writeModRelease(meta, new Map([["mods/alpha/alpha.so", file]])) });
+  }
+  const assets = await Promise.all([...archives].map(async ([name, { id, archive }]) =>
+    ({ id, name, state: "uploaded", size: archive.length, digest: `sha256:${await sha256Hex(archive)}` })));
+  let listed = assets;
+  const mock: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith("/tinkerglass-mod-alpha")) return Response.json({ topics: ["tinkerglass-mod"] });
+    if (url.startsWith("https://api.github.com/")) return Response.json({ id: 21,
+      url: "https://api.github.com/repos/owner/tinkerglass-mod-alpha/releases/21", tag_name: "v1.0.0", draft: false, prerelease: false, assets: listed });
+    return new Response(archives.get(url.split("/").at(-1)!)!.archive as BodyInit);
+  };
+  const source = githubModSource("https://github.com/owner/tinkerglass-mod-alpha");
+  const took = async (choice?: { platform?: string; sha256?: string }) => (await fetchPublicMod(source, mock, undefined, choice)).assetId;
+  assert.equal(await took(), 42);
+  assert.equal(await took({ platform: "zv902" }), 42);
+  assert.equal(await took({ platform: "zv300" }), 43);
+  assert.equal(await took({ platform: "zv902", sha256: assets[1].digest.slice(7) }), 43);
+  listed = [assets[0]];
+  assert.equal(await took({ platform: "zv300" }), 42, "a release from before: its only archive, which the planner then refuses");
 });

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { decodeStatement, verifyAttestation } from "../../core/src/sigstore.ts";
-import { predicateLabel, provenanceView, refInfo } from "../src/lib/attestation-view.ts";
+import { predicateLabel, predicateNote, provenanceView, refInfo } from "../src/lib/attestation-view.ts";
 
 const set = JSON.parse(readFileSync(new URL("../../core/test/fixtures/attestation-set.json", import.meta.url), "utf8"));
 
@@ -29,4 +29,11 @@ test("SLSA provenance and certificate claims become a readable view", async () =
 test("refs are named by kind", () => {
   assert.deepEqual(refInfo("refs/heads/main"), { kind: "branch", name: "main" });
   assert.deepEqual(refInfo("refs/pull/12/merge"), { kind: "pull request", name: "#12" });
+});
+
+test("a vouch note names a workflow signer, not a person", () => {
+  const vouch = "https://tinkerglass.org/attestation/vouch/v1";
+  assert.match(predicateNote(vouch, { issuer: "https://token.actions.githubusercontent.com" }) ?? "", /workflow/);
+  assert.match(predicateNote(vouch, { issuer: "https://github.com/login/oauth" }) ?? "", /person/);
+  assert.match(predicateNote(vouch) ?? "", /could not be verified/, "no identity claims nothing");
 });

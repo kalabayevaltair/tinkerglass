@@ -117,3 +117,8 @@ test("a preset's file is assets/<slug>.jpg below the mod's installed files", () 
     assert.equal(run(["path", name, "/vendor/x/mods/background"])[0][0], `/vendor/x/mods/background/assets/${slug}.jpg`);
   }
 });
+
+test("the mod looks for the uploaded picture under the name the app stores it, on every platform", () => {
+  const source = readFileSync(resolve(HERE, "../background.c"), "utf8");
+  assert.equal(/^#define MINE "(.+)"$/m.exec(source)?.[1], manifest.data!.image.file);
+});

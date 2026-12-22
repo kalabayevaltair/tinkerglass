@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FAKE_HUB, FAKE_LINK } from "./hostbuild.ts";
-import { makeRoot, withEnv, type Root, stage, tgd, read, ctl, vendorRo, sleep, until, session, exited, remounts, describe, test } from "./tgd.fixture.ts";
+import { makeRoot, withEnv, type Root, stage, tgd, healthyNow, read, ctl, vendorRo, sleep, until, session, exited, remounts, describe, test } from "./tgd.fixture.ts";
 
 const tmpfs = (r: Root) => existsSync(join(r.dir, "mounts/vendor/tinkerglass.tmpfs"));
 
@@ -69,6 +69,28 @@ describe("ram", () => {
     assert.equal(tgd(r, "leave-ram").ram, false);
     assert.equal(remounts(r), before, "/vendor never remounted");
     assert.ok(vendorRo(r));
+  });
+
+  test("leave-ram exits 3 when init does not bring the stock UI back", () => {
+    const r = withEnv(makeRoot(), { TG_TEST_STOCK_WAIT_MS: "100" });
+    tgd(r, "commit", stage(r, { version: "0.1.0" }));
+    tgd(r, "commit", stage(r, { version: "0.2.0" }), "--ram");
+    // a directory where init.svc.dji_glasses belongs: init never reports the service running
+    rmSync(join(r.dir, "props/init.svc.dji_glasses"));
+    mkdirSync(join(r.dir, "props/init.svc.dji_glasses"));
+    try {
+      const res = tgd(r, "leave-ram");
+      assert.equal(res.ok, false);
+      assert.equal(res.code, 3, JSON.stringify(res));
+      assert.match(String(res.error), /RAM try ended, but the stock UI does not run/);
+      assert.ok(!tmpfs(r), "the RAM try did end");
+      assert.ok(vendorRo(r));
+      assert.equal(tgd(r, "status").ram, false);
+    } finally {
+      // the afterEach stops the root with the default wait: restore a prop init can report
+      rmSync(join(r.dir, "props/init.svc.dji_glasses"), { recursive: true });
+      writeFileSync(join(r.dir, "props/init.svc.dji_glasses"), "running\n");
+    }
   });
 
   test("uninstall of a RAM try unmounts it and uninstalls the real install below", () => {
@@ -252,7 +274,7 @@ describe("hub", () => {
     const r = makeRoot();
     tgd(r, "commit", stage(r));
     const c = session(r, "start");
-    await until(() => (tgd(r, "status") as unknown as { session: { info: string | null } }).session.info?.includes("healthy=1") ?? false);
+    await until(() => healthyNow(r));
     tgd(r, "stop");
     await exited(c);
     assert.doesNotMatch(tgLog(r), /hub/);

@@ -1,8 +1,8 @@
 // Install planner: bundle + selection → the staging tree, the device index and
 // the generated menu file. Pure (no device access), shared by web and CLI.
-import { sha256Hex, type Bundle, type BundleMod, type FileEntry } from "./bundle.ts";
-import { device } from "./contract.ts";
-import { dirName, isAlpha, isCore, modMaturity, modRoot, preloadPath, supportsFirmware } from "./mod/manifest.ts";
+import { requireBundleFor, sha256Hex, type Bundle, type BundleMod, type FileEntry } from "./bundle.ts";
+import { device, targetPlatform } from "./contract.ts";
+import { dirName, isAlpha, isCore, modMaturity, modRoot, preloadPath, supportsFirmware, supportsPlatform } from "./mod/manifest.ts";
 import { satisfies, valid } from "semver";
 
 /** Core modules in preload order. */
@@ -19,7 +19,7 @@ export interface Resolved {
 }
 
 /** Schema 2 adds required modules; schema 3 validates the selected set. */
-export function resolveSelection(bundle: Bundle, wanted: string[], firmware: string | null): Resolved {
+export function resolveSelection(bundle: Bundle, wanted: string[], firmware: string | null, platform: string = targetPlatform()): Resolved {
   if (valid(bundle.meta.sdk) !== bundle.meta.sdk) throw new Error(`invalid mod SDK version ${bundle.meta.sdk}`);
   const byId = new Map(bundle.meta.mods.map((m) => [m.manifest.id, m]));
   if (byId.size !== bundle.meta.mods.length) throw new Error("duplicate mod id in bundle");
@@ -60,11 +60,14 @@ export function resolveSelection(bundle: Bundle, wanted: string[], firmware: str
   for (const m of mods) {
     if (modMaturity(m.manifest) === "eol") warnings.push(`${m.manifest.name} is end-of-life and no longer maintained`);
     if (m.manifest.schema === 3) {
+      if (!supportsPlatform(m.manifest, platform))
+        throw new Error(`${m.manifest.name} is not compatible with ${platform}; supported: ${
+          Object.entries(m.manifest.platforms).map(([p, range]) => `${p} ${range}`).join(", ")}`);
       if (firmware === null)
         warnings.push(`${m.manifest.name}: platform/firmware compatibility cannot be checked without a firmware version`);
-      else if (!supportsFirmware(m.manifest, device.platform, firmware))
-        throw new Error(`${m.manifest.name} is not compatible with ${device.platform} firmware ${firmware}; supported: ${
-          Object.entries(m.manifest.platforms).map(([platform, range]) => `${platform} ${range}`).join(", ")}`);
+      else if (!supportsFirmware(m.manifest, platform, firmware))
+        throw new Error(`${m.manifest.name} is not compatible with ${platform} firmware ${firmware}; supported: ${
+          Object.entries(m.manifest.platforms).map(([p, range]) => `${p} ${range}`).join(", ")}`);
     } else {
       const fw = m.manifest.firmware;
       if (fw && firmware && !fw.includes(firmware))
@@ -183,8 +186,9 @@ export function settingsText(mods: BundleMod[]): string {
   return lines.join("\n") + "\n";
 }
 
-export async function makePlan(bundle: Bundle, sel: Selection, firmware: string | null): Promise<Plan> {
-  const { mods, warnings } = resolveSelection(bundle, sel.mods, firmware);
+export async function makePlan(bundle: Bundle, sel: Selection, firmware: string | null, platform: string = targetPlatform()): Promise<Plan> {
+  requireBundleFor(bundle, platform);
+  const { mods, warnings } = resolveSelection(bundle, sel.mods, firmware, platform);
   /* the boot rc is part of every version; it only runs when init parses it
    * after the trigger set ctl.loadrc, and `tgd arm` is what plants that */
   const bootRc = device.files.boot_rc;
@@ -207,6 +211,11 @@ export async function makePlan(bundle: Bundle, sel: Selection, firmware: string 
     path: device.files.settings, data: settings,
     entry: { path: device.files.settings, sha256: await sha256Hex(settings), size: settings.length, mode: "0644", label: "file" },
   });
+  for (const m of mods) {
+    const path = `${device.files.manifests}/${m.manifest.id}.json`;
+    const data = new TextEncoder().encode(JSON.stringify(m.manifest));
+    files.push({ path, data, entry: { path, sha256: await sha256Hex(data), size: data.length, mode: "0644", label: "file" } });
+  }
   if (files.length > device.limits.max_files) throw new Error("install exceeds device file limit");
   if (files.some((f) => f.path.length > device.limits.max_path)) throw new Error("install path exceeds device limit");
   files.sort((a, b) => a.path.localeCompare(b.path));
@@ -235,10 +244,10 @@ export async function makePlan(bundle: Bundle, sel: Selection, firmware: string 
   };
 }
 
-/** Default selection: every stable or beta mod marked default. */
-export function defaultSelection(bundle: Bundle): string[] {
+/** Default selection: every stable or beta mod marked default and targeting this platform. */
+export function defaultSelection(bundle: Bundle, platform: string = targetPlatform()): string[] {
   return bundle.meta.mods
-    .filter((m) => !isCore(m.manifest.id) && m.manifest.default && !isAlpha(m.manifest) && modMaturity(m.manifest) !== "eol")
+    .filter((m) => !isCore(m.manifest.id) && m.manifest.default && !isAlpha(m.manifest) && modMaturity(m.manifest) !== "eol" && supportsPlatform(m.manifest, platform))
     .map((m) => m.manifest.id);
 }
 

@@ -1,24 +1,18 @@
 // Watching a session start, shared by `tg` and the web app: what the goggles are doing between
-// `tgd start` and the health check, read from fields tgd's status already has.
+// the start and the health check, read from fields tgd's status already has (over core.link).
 //
-//   run/session  "mode=start tgd=<pid> ui=<pid> started=<epoch ms> healthy=0|1"   (session.info)
-//   run/health   "pid=<pid> loaded=<n> expected=<n> frames=<n> t=<s>"            (session.health)
+//   run/session  the session: its mode, tgd's and the UI's pid, started, healthy   (session.info)
+//   run/health   the loader's report: pid, loaded/expected modules, frames, seconds  (session.health)
 //
 // The loader writes run/health every second until the mods run (all modules loaded, the UI
 // drew), then at 10, 20 and 30 s (contract health_reports_s); tgd decides
 // "healthy" once, health_check_s after the UI started. The early report is enough to *show*
 // that the mods run; everything that changes the goggles (finalize, arming, rollback) still
 // waits for tgd's healthy=1.
-import { TGD, device } from "./contract.ts";
-import { retrying, sleep, type Device } from "./device.ts";
-import { isHealthy, type TgdStatus } from "./tgd.ts";
-
-/** "a=1 b=2" → { a: 1, b: 2 } (numbers only; anything else is left out) */
-export function kv(line: string | null | undefined): Record<string, number> {
-  const out: Record<string, number> = {};
-  for (const m of (line ?? "").matchAll(/([a-z_]+)=(-?\d+)/g)) out[m[1]] = Number(m[2]);
-  return out;
-}
+import { device } from "./contract.ts";
+import { sleep } from "./device.ts";
+import type { LinkGoggles } from "./goggles.ts";
+import { fromLink, isHealthy, type TgdStatus } from "./tgd.ts";
 
 export interface SessionView {
   running: boolean;
@@ -32,11 +26,10 @@ export interface SessionView {
 }
 
 export function sessionView(s: TgdStatus | null): SessionView {
-  const info = kv(s?.session.info), h = kv(s?.session.health);
-  const ui = info.ui > 0 ? info.ui : null;
-  const report = ui !== null && h.pid === ui && "loaded" in h && "expected" in h
-    ? { loaded: h.loaded, expected: h.expected, frames: h.frames ?? -1, t: h.t ?? 0 } : null;
-  return { running: !!s?.session.running, ui, started: info.started ?? null, healthy: isHealthy(s), report };
+  const info = s?.session.info, h = s?.session.health;
+  const ui = info && info.uiPid > 0 ? info.uiPid : null;
+  const report = ui !== null && h && h.pid === ui ? { loaded: h.loaded, expected: h.expected, frames: h.frames, t: h.seconds } : null;
+  return { running: !!s?.session.running, ui, started: info?.startedMs ?? null, healthy: isHealthy(s), report };
 }
 
 /** The mods run: tgd's health check passed, or the loader's early report (usually a few
@@ -93,21 +86,13 @@ export function sessionPhase(s: TgdStatus | null): SessionPhase {
   return v.ui ? "starting" : "stopping";
 }
 
-/** One round trip: status, the device clock and (while the UI is not up yet) the log's tail. */
+/** Status with the goggles' clock and (while the UI is not up yet) the log's tail. */
 interface Polled { status: TgdStatus | null; now: number; log: string }
-async function poll(dev: Device, withLog: boolean): Promise<Polled> {
-  const r = await dev.sh(`echo TG_NOW=$(date +%s); ${TGD} status 2>&1${withLog ? `; ${TGD} log -n 12 2>&1` : ""}`);
-  const now = Number(/TG_NOW=(\d+)/.exec(r.out)?.[1] ?? 0) * 1000;
-  let status: TgdStatus | null = null, log = "";
-  for (const line of r.out.split("\n")) {
-    if (!line.startsWith("{")) continue;
-    const j = JSON.parse(line) as Record<string, unknown>;
-    if ("session" in j) status = j as unknown as TgdStatus;
-    else if (typeof j.log === "string") log = j.log;
-    else if (j.ok === false) throw new Error(String(j.error));
-  }
-  if (!status) throw new Error(`tgd status: no answer (${r.out.trim().slice(-200) || `exit ${r.code}`})`);
-  return { status, now, log };
+async function poll(g: LinkGoggles, withLog: boolean): Promise<Polled> {
+  const s = await g.link.status();
+  if (!s.tgdStatus) throw new Error("status: tgd's part is missing");
+  // the log only feeds the settle estimate: a failed read must not cost the status
+  return { status: fromLink(s.tgdStatus), now: Number(s.nowMs), log: withLog ? await g.log(12).catch(() => "") : "" };
 }
 
 export interface WatchOpts {
@@ -120,6 +105,9 @@ export interface WatchOpts {
   /** a UI pid to ignore (the one before a reload) */
   notUi?: number | null;
   dir?: string;
+  /** a new link after this one went (the mods restarted under a USB link, a dropped ADB
+   *  connection); without it a lost link ends the wait */
+  reconnect?: () => Promise<LinkGoggles>;
 }
 
 /** How long a session that was never seen running may take to appear before it counts as
@@ -127,23 +115,27 @@ export interface WatchOpts {
 const START_GRACE_MS = 5000;
 
 /** The poll interval of `waitHealthy`. Host tests, whose fake tgd checks health within about a
- *  second, poll faster; on goggles each poll is an ADB round trip. */
+ *  second, poll faster. */
 export const watchTiming = { pollMs: 1000 };
 
 /** Poll until tgd's health check passed or the session ended (or the timeout). Polls once a
  *  second (`watchTiming`); the first look comes right away (a start returns after tgd detached). */
-export async function waitHealthy(dev: Device, o: WatchOpts): Promise<TgdStatus | null> {
+export async function waitHealthy(g: LinkGoggles, o: WatchOpts): Promise<TgdStatus | null> {
   const t0 = Date.now(), end = t0 + (o.timeoutMs ?? 90_000);
   let last: TgdStatus | null = null, toldRunning = false, seen = false;
   for (let first = true; Date.now() < end; first = false) {
     if (!first) await sleep(watchTiming.pollMs);
     try {
       const view: SessionView | null = last ? sessionView(last) : null;
-      const r: Polled = await retrying(dev, () => poll(dev, !view?.ui || view.ui === o.notUi), 4, o.log);
+      if (g.link.lost) {
+        if (!o.reconnect) return last;
+        g = await o.reconnect();
+      }
+      const r: Polled = await poll(g, !view?.ui || view.ui === o.notUi);
       let s: TgdStatus | null = r.status;
       const v = sessionView(s);
       // a reload: the old UI's report still stands until tgd swapped it
-      if (s && ((o.notUi && v.ui === o.notUi) || (o.dir && !s.session.info?.split(/\s+/).includes(`dir=${o.dir}`))))
+      if (s && ((o.notUi && v.ui === o.notUi) || (o.dir && s.session.info?.dir !== o.dir)))
         s = { ...s, session: { ...s.session, info: null, health: null } };
       last = s;
       const phase = sessionPhase(s);

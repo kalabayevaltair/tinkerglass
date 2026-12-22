@@ -76,7 +76,7 @@ export function leaseBase(info = readFileSync("/proc/self/mountinfo", "utf8")): 
   return null;
 }
 
-export const leasePrerequisite = "needs an executable non-overlay temp directory; ./tg dev test --container supplies one";
+export const leasePrerequisite = "needs an executable non-overlay temp directory; tg dev test --container supplies one";
 
 export interface Root {
   dir: string;
@@ -120,14 +120,96 @@ export function stage(r: Root, opts: { version?: string; sdk?: string; rc?: bool
   return "/data/tinkerglass/stage";
 }
 
-export function tgd(r: Root, ...args: string[]): { ok: boolean; [k: string]: unknown } {
-  const p = spawnSync(TGD, args, { env: r.env, encoding: "utf8", timeout: 20000 });
-  const line = p.stdout.trim().split("\n").filter(Boolean).pop() ?? "{}";
-  try {
-    return JSON.parse(line);
-  } catch {
-    throw new Error(`tgd ${args.join(" ")}: bad output ${JSON.stringify(p.stdout)} ${p.stderr}`);
+/** What `tgd <args>` did: tgd prints one line for people and exits 0 (done), 1 (failed: the line
+ *  says why), 2 (usage) or 3 (partly done); the facts a host needs it reads from the state files,
+ *  as the server does (the receipt after a commit, `current` around a rollback, the version dirs
+ *  after an uninstall), and `status`/`config`/`log` print their text. */
+export interface TgdResult {
+  ok: boolean;
+  code: number | null;
+  line: string;
+  out: string;
+  error?: string;
+  [k: string]: unknown;
+}
+
+const currentOf = (r: Root) => { try { return readlinkSync(join(r.dir, "vendor/tinkerglass/current")); } catch { return ""; } };
+const versionDirs = (r: Root) => { try { return readdirSync(join(r.dir, "vendor/tinkerglass")).filter((d) => d.startsWith("v")).length; } catch { return 0; } };
+
+/** `tgd status`'s "name: value" lines, typed back ("-" none, yes/no booleans, lists split). */
+export function parseStatus(out: string): Record<string, unknown> {
+  const s: Record<string, unknown> = {};
+  for (const l of out.split("\n")) {
+    const m = /^([a-z_]+): (.*)$/.exec(l);
+    if (!m) continue;
+    const [, k, v] = m;
+    s[k] = v === "-" ? null : v === "yes" ? true : v === "no" ? false : v;
   }
+  s.other_versions = s.other_versions ? String(s.other_versions).split(" ") : [];
+  s.mods = s.mods ? String(s.mods).split(", ") : [];
+  s.session = { running: s.session !== null && s.session !== undefined, text: s.session };
+  return s;
+}
+
+export function tgd(r: Root, ...args: string[]): TgdResult {
+  const receiptPath = "data/tinkerglass/state/install_id";
+  const receiptOf = () => { try { return read(r, receiptPath); } catch { return ""; } };   // a test may block it with a dir
+  const before = { current: currentOf(r), receipt: receiptOf(), ram: receiptOf().startsWith("ram ") };
+  const p = spawnSync(TGD, args, { env: r.env, encoding: "utf8", timeout: 20000 });
+  const out = p.stdout ?? "";
+  const line = out.trim().split("\n").filter(Boolean).pop() ?? "";
+  const res: TgdResult = { ok: p.status === 0, code: p.status, line, out };
+  if (!res.ok) res.error = line || (p.stderr ?? "").trim() || `tgd ${args.join(" ")}: ${p.signal ?? p.status}`;
+  switch (args[0]) {
+    case "commit": {
+      const receipt = receiptOf();
+      const [mode, id, dir, prev] = receipt.trim().split(" ");
+      if ((p.status === 0 || p.status === 3) && receipt !== before.receipt)
+        Object.assign(res, { dir, install_id: id, previous: prev === "-" ? null : prev, ram: mode === "ram" });
+      break;
+    }
+    case "rollback": case "revert":
+      Object.assign(res, { swapped: currentOf(r) !== before.current, current: currentOf(r) || null });
+      break;
+    case "uninstall":
+      if (res.ok) Object.assign(res, { left: versionDirs(r), ram: before.ram && /RAM try/.test(line) });
+      break;
+    case "leave-ram":
+      res.ram = /^RAM try ended/.test(line);
+      break;
+    case "status":
+      Object.assign(res, parseStatus(out));
+      break;
+    case "config": {
+      const config: Record<string, string> = {};
+      for (const l of out.split("\n")) { const m = /^([A-Za-z0-9_]+)=(.*)$/.exec(l); if (m) config[m[1]] = m[2]; }
+      Object.assign(res, { config, reload: /after a UI reload/.test(out) });
+      break;
+    }
+    case "log":
+      res.log = out;
+      break;
+    case "usb":
+      Object.assign(res, {
+        enabled: !existsSync(join(r.dir, "data/tinkerglass/state/usb_mode")),
+        switching: /^switching to/.test(line),
+        active: /^(already )?in the tinkerglass USB mode/.test(line) || /, active now /.test(line),
+        restart: /older boot\.rc is loaded/.test(line),
+      });
+      break;
+    case "start":
+      res.detached = /^started \(pid \d+\)/.test(line);
+      break;
+    case "settle": case "finalize":
+      Object.assign(res, {
+        // only when it ran: "kept ...", or a later step failing after it (the read-only remount too)
+        cleanup: /cleanup failed/.test(line) ? "failed (see the log)"
+          : /^kept | settled, but boot start|\/vendor is NOT read-only/.test(line) ? "done" : null,
+        boot: /boot start armed/.test(line) ? "armed" : /boot start off/.test(line) ? "off" : null,
+      });
+      break;
+  }
+  return res;
 }
 
 export const read = (r: Root, p: string) => (existsSync(join(r.dir, p)) ? readFileSync(join(r.dir, p), "utf8") : "");
@@ -205,3 +287,5 @@ export function memWord(r: Root, at: number): number {
   closeSync(fd);
   return b.readUInt32LE();
 }
+/** `tgd status` says the session is healthy */
+export const healthyNow = (r: Root) => / ui \d+, healthy, /.test(String((tgd(r, "status").session as { text: unknown }).text));

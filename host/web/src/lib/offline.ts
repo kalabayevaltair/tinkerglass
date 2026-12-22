@@ -15,8 +15,8 @@ export interface Build {
   prerendered: string[];
   immutable: string[];
   assets: string[];
-  /** the bundle's path and the sha256 this build was made with (null: built without a bundle) */
-  bundle: { path: string; sha256: string } | null;
+  /** the paths of the bundles and the sha256 of those this build was made with */
+  bundles: { path: string; sha256: string }[];
 }
 
 interface Extendable { waitUntil(p: Promise<unknown>): void }
@@ -57,7 +57,7 @@ export function serviceWorker(scope: WorkerScope, build: Build) {
   const prefix = cacheName(base, "");
   const urls = precachePaths(build).map((p) => new URL(p, base).href);
   const precached = new Set(urls);
-  const bundleUrl = build.bundle && new URL(build.bundle.path, base).href;
+  const bundles = new Map(build.bundles.map((b) => [new URL(b.path, base).href, b.sha256]));
 
   async function fill() {
     const cache = await scope.caches.open(name);
@@ -66,7 +66,7 @@ export function serviceWorker(scope: WorkerScope, build: Build) {
         // past the HTTP cache: the files of this build, not an older copy the browser kept
         let res = await scope.fetch(new Request(url, { cache: "reload" }));
         if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
-        if (url === bundleUrl && (await sha256Hex(scope.crypto, await res.clone().arrayBuffer())) !== build.bundle!.sha256)
+        if (bundles.has(url) && (await sha256Hex(scope.crypto, await res.clone().arrayBuffer())) !== bundles.get(url))
           throw new Error(`${url} is not the bundle this version was built with (a deploy in progress?)`);
         // a redirected response can't answer a navigation: keep a plain copy
         if (res.redirected) res = new Response(await res.blob(), { status: res.status, statusText: res.statusText, headers: res.headers });

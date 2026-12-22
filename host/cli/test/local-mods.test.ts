@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import http from "node:http";
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -14,7 +15,7 @@ import { device } from "../../core/src/contract.ts";
 import { validateManifest } from "../../core/src/mod/manifest.ts";
 import { readModImages, selectBuildMods } from "../src/build.ts";
 import { watchLocalMods } from "../src/local-watch.ts";
-import { devServerEnv, selectedLocalMods, staticServer } from "../src/web.ts";
+import { devServerEnv, selectedLocalMods, serveStatic, staticServer } from "../src/web.ts";
 import { modProxy } from "../src/proxy-dev.ts";
 
 const root = fileURLToPath(new URL("../../..", import.meta.url));
@@ -59,6 +60,12 @@ test("PR static server serves mod routes from the shell without rewriting other 
     assert.equal((await fetch(base + "/mod/installed/alpha/extra")).status, 404);
     assert.equal((await fetch(base + "/unknown")).status, 404);
     assert.equal(await (await fetch(base + "/")).text(), "home");
+    // a path that is no valid percent-encoding is a bad request, not a crash of the server
+    const bad = await new Promise<number>((resolve, reject) => {
+      http.get(`${base}/%E0%A4%A`, (res) => { res.resume(); resolve(res.statusCode ?? 0); }).on("error", reject);
+    });
+    assert.equal(bad, 400);
+    assert.equal((await fetch(base + "/")).status, 200);
   } finally {
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     rmSync(tmp, { recursive: true, force: true });
@@ -473,4 +480,20 @@ test("watching a mod directory follows newly added symlinked mods", async () => 
     assert.equal(errors.length, 1);
     assert.ok(errors[0] instanceof SyntaxError);
   } finally { close(); rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test("serving on a port that is taken rejects, and does not announce a server", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "tg-static-busy-"));
+  const holder = createServer();
+  holder.listen(0, "127.0.0.1");
+  await once(holder, "listening");
+  const { port } = holder.address() as { port: number };
+  let announced = false;
+  try {
+    await assert.rejects(serveStatic(tmp, port, () => { announced = true; }), /EADDRINUSE/);
+    assert.equal(announced, false);
+  } finally {
+    await new Promise<void>((resolve) => holder.close(() => resolve()));
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

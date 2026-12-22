@@ -4,7 +4,7 @@ Use the DJI Goggles 3 as a PC monitor over the USB cable, with head tracking
 sent back to the PC. No drone and no Wi-Fi needed.
 
 ```
-PC ──USB video interface──► pcdisplay_bridge ──► VC8000D decode ──► VIDEO0 / GFX1
+PC ──link stream (core.link)──► pcdisplay_bridge ──► VC8000D decode ──► VIDEO0 / GFX1
 PC ◄──────── head pose / frame stats ──── pcdisplay_bridge ◄── hub (core.hub) ◄── MCU head attitude (100 Hz)
 ```
 
@@ -43,8 +43,8 @@ back and another client can connect. Log: `run/pcdisplay/bridge.log` (shown in
 the web app's Logs tab).
 
 PC sessions: the web app's panel and eyepiece-pc start a bridge of their own with `-1` through
-the control link (a `Launch` on control 0 or 1, which core.link turns into core.menu's launch
-request, so the bridge runs as from the menu) and stream once core.link answers that it is ready.
+the control link (a `Launch`, which core.link turns into core.menu's launch request, so the
+bridge runs as from the menu) and open its stream once core.link answers that it is ready.
 That bridge ends with the session: at the client's `Quit`, when the stream breaks, or when no
 client came within 20 s.
 
@@ -63,20 +63,13 @@ browser sends a captured frame only when the screen changed, at most at its refr
 
 ## Transport
 
-- **USB bulk**: the video interface of the tinkerglass USB mode (`ff/54/03`, FunctionFS function
-  `tgv`, docs/architecture.md "USB mode"). init and `tg-usbd` own the function; the bridge opens
-  its endpoint files (`ep1` host to goggles, `ep2` goggles to host) while the interface exists
-  and pumps them to a socketpair ([device/lib/usbvideo](../../device/lib/usbvideo), shared with
-  [Screen Cast](../screencast)). There is no enable event, so a session starts with the host's
-  first bytes (the PC's Ping) and ends at the client's `Quit`, when the stream breaks, or when it
-  is silent for 5 s.
-- **One program on the interface**: the bridge holds `run/video.lock` while its endpoints are
-  open, and takes the interface before it hides the GUI. While Screen Cast has the interface, or
-  before the USB mode is up, a bridge from the menu waits for it with the goggles' UI still shown
-  (Back cancels) and logs why; a session bridge (`-1`, the web app's) that finds Screen Cast
-  holding it exits at once without hiding the GUI, so the launch fails instead of timing out (one
-  that finds no endpoints yet goes on: the PC launched it in the USB mode, they follow). A menu
-  bridge that finds the interface taken between two PC sessions exits and gives the display back.
+- **Link stream**: the bridge offers a stream (`device/sdk/tg_stream.h`,
+  `run/pcdisplay/stream.sock`); a client opens it with `StreamOpen "pcdisplay"` on its connection
+  to the goggles (core.link relays the bytes; the web app opens it on its one connection, USB or
+  ADB). The bridge serves one client at a time. A session starts with the client's first bytes
+  (the PC's Ping) and ends at the client's `Quit`, when the stream ends, or when it is silent for
+  5 s. The bridge writes its `ready` marker once it listens, so a launch's answer means the stream
+  can be opened.
 - **TCP** only with `-p <port>` (the host tests); there is no `adb forward` path any more.
 
 ## Bridge protocol
@@ -84,8 +77,8 @@ browser sends a captured frame only when the screen changed, at most at its refr
 eyepiece-pc's: protobuf `Envelope` messages behind a 4-byte big-endian length (version 4).
 The schema [eyepiece-rpc.proto](eyepiece-rpc.proto) is a copy of eyepiece-pc's
 `contract/eyepiece-rpc.proto`, which defines it (documentation there: `docs/protocol/bridge.md`);
-`./tg dev proto --from=<eyepiece-pc checkout>` takes a new version and regenerates the nanopb code
-in [bridge/gen](bridge/gen), which is committed (`./tg dev build` only needs the NDK; it refuses a
+`tg dev proto --from=<eyepiece-pc checkout>` takes a new version and regenerates the nanopb code
+in [bridge/gen](bridge/gen), which is committed (`tg dev build` only needs the NDK; it refuses a
 stale copy). The panel's [web/wire.ts](web/wire.ts) codes the few messages it uses by hand.
 
 A client configures the stream first (`Configure`: codec, layout, optional pane) and sends
@@ -128,7 +121,7 @@ itself (`tinkerglass_hub -Z -f` sends it anyway). Its output line contains
 ## Bridge options
 
 ```
--p PORT      also listen on TCP 127.0.0.1:PORT, for the host tests (0: a free port); without it USB only
+-p PORT      also listen on TCP 127.0.0.1:PORT, for the host tests (0: a free port); without it the link stream only
 -A           listen on all interfaces instead of loopback
 -s WxH       panel size the bridge reports (default 1920x1080)
 -c N         colour-convert threads for alpha panes (default 4)
@@ -147,7 +140,7 @@ itself (`tinkerglass_hub -Z -f` sends it anyway). Its output line contains
 
 ## Build
 
-Part of `./tg dev build`. The standalone script builds the binary alone, or an
+Part of `tg dev build`. The standalone script builds the binary alone, or an
 x86-64 version for protocol tests on the PC:
 
 ```sh

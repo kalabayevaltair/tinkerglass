@@ -139,10 +139,6 @@ void dispout_stereo_off(void);
 void dispout_reset_stale_3d(void);
 int  hwdec_hal_init(void);
 
-/* the bridge protocol over tinkerglass' video interface (FunctionFS endpoints held by
- * tg-usbd's function; the byte stream is the TCP stream's): device/lib/usbvideo */
-#include "tg_usbvideo.h"
-
 /* headtrack.c — head attitude from tinkerglass's hub (core.hub, IMU provider, 100 Hz). A client
  * thread subscribes while head tracking is enabled; no DJI bus code in the bridge.         */
 typedef void (*pose_cb_t)(float yaw, float pitch, float roll);   /* degrees */

@@ -47,7 +47,9 @@
 #include <unistd.h>
 
 #include "tg.h"
+#include "tgc.h"
 #include "tg_request.h"
+#include "tg_sym.h"
 
 TG_MOD("core.menu");
 
@@ -152,7 +154,8 @@ static int add_menu_line(char *line) {
     int nf = 0;
     /* strsep keeps empty fields (subtitle/icon may be empty) */
     while (nf < 7 && (field[nf] = strsep(&p, "\t"))) nf++;
-    if (nf < 7 || !field[0][0] || !field[2][0] || !field[5][0] || strstr(field[5], "..")) {
+    if (nf < 7 || !field[0][0] || !field[2][0] || !field[5][0] || strstr(field[5], "..") ||
+        (field[5][0] == '/' && strncmp(field[5], "/vendor/tg_", 11))) {
         if (line[0]) TG_LOG(H, TG_WARN, "menu: bad line skipped");
         return 0;
     }
@@ -161,8 +164,9 @@ static int add_menu_line(char *line) {
     s->priority = atoi(field[1]);
     snprintf(s->label, sizeof s->label, "%s", field[2]);
     snprintf(s->subtitle, sizeof s->subtitle, "%s", field[3]);
-    if (field[4][0]) snprintf(s->icon, sizeof s->icon, "%s/%s", TG_PATH_CURRENT, field[4]);
-    snprintf(s->run, sizeof s->run, "%s/%s", TG_PATH_CURRENT, field[5]);
+    if (field[4][0]) snprintf(s->icon, sizeof s->icon, "%s/%s", tgc_current_dir(), field[4]);
+    if (field[5][0] == '/') snprintf(s->run, sizeof s->run, "%s", field[5]);   /* flat /vendor exec (N3) */
+    else snprintf(s->run, sizeof s->run, "%s/%s", tgc_current_dir(), field[5]);
     /* mod id: the part of the entry id before the last '.' */
     snprintf(s->mod, sizeof s->mod, "%s", field[0]);
     char *dot = strrchr(s->mod, '.');
@@ -179,7 +183,7 @@ static int add_menu_line(char *line) {
 /* Parse the generated menu file. Malformed lines are skipped and logged. */
 static void load_menu_file(void) {
     char path[300];
-    snprintf(path, sizeof path, "%s/%s", TG_PATH_CURRENT, TG_FILE_MENU);
+    snprintf(path, sizeof path, "%s/%s", tgc_current_dir(), TG_FILE_MENU);
     FILE *f = fopen(path, "re");
     if (!f) return;
     char line[1024];
@@ -210,7 +214,8 @@ static void build_app_env(void) {
     if (!g_app_env) return;
     int k = 0;
     for (int i = 0; i < n; i++)
-        if (strncmp(environ[i], "LD_PRELOAD=", 11) && strncmp(environ[i], "TG_", 3)) g_app_env[k++] = environ[i];
+        if (strncmp(environ[i], "LD_PRELOAD=", 11) &&
+            (strncmp(environ[i], "TG_", 3) || !strncmp(environ[i], "TG_CURRENT_DIR=", 15))) g_app_env[k++] = environ[i];
 }
 
 /* by: "menu" for a tap, "request" for a launch request; the app reads it as TG_LAUNCHED_BY */
@@ -329,14 +334,48 @@ static int load_icon(const char *path, int *w, int *h) {
     return 1;
 }
 
-static void *make_icon(int w, int h, const unsigned char *src) {
+/* Scale an RGBA icon down, in place, to fit maxw x maxh; keeps its shape, never enlarges. The N3's
+ * sidebar clips a larger icon at the sides. Area average with the colour weighted by alpha: plain
+ * averaging pulls the edges towards the transparent pixels' black. */
+static void shrink_icon(unsigned char *px, int *w, int *h, int maxw, int maxh) {
+    int sw = *w, sh = *h, dw = sw, dh = sh;
+    if (dw > maxw) { dh = dh * maxw / dw; dw = maxw; }
+    if (dh > maxh) { dw = sw * maxh / sh; dh = maxh; }
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+    if (dw == sw && dh == sh) return;
+    for (int y = 0; y < dh; y++)
+        for (int x = 0; x < dw; x++) {
+            /* in units of 1/dw and 1/dh of a source pixel */
+            int x0 = x * sw, x1 = x0 + sw, y0 = y * sh, y1 = y0 + sh;
+            unsigned long long sum[3] = { 0, 0, 0 }, alpha = 0, area = (unsigned long long)sw * sh;
+            for (int sy = y0 / dh; sy * dh < y1; sy++) {
+                int wy = (y1 < (sy + 1) * dh ? y1 : (sy + 1) * dh) - (y0 > sy * dh ? y0 : sy * dh);
+                for (int sx = x0 / dw; sx * dw < x1; sx++) {
+                    int wx = (x1 < (sx + 1) * dw ? x1 : (sx + 1) * dw) - (x0 > sx * dw ? x0 : sx * dw);
+                    const unsigned char *s = px + ((long)sy * sw + sx) * 4;
+                    unsigned long long a = (unsigned long long)wx * wy * s[3];
+                    for (int c = 0; c < 3; c++) sum[c] += a * s[c];
+                    alpha += a;
+                }
+            }
+            /* never past a source pixel still to be read */
+            unsigned char *d = px + ((long)y * dw + x) * 4;
+            for (int c = 0; c < 3; c++) d[c] = alpha ? (unsigned char)((sum[c] + alpha / 2) / alpha) : 0;
+            d[3] = (unsigned char)((alpha + area / 2) / area);
+        }
+    *w = dw; *h = dh;
+}
+
+static void *make_icon(int w, int h, const unsigned char *src, int frames) {
     if (!g_create_bmp || !g_lock_bmp || !g_unlock_bmp) return NULL;
     XPoint sz = { w, h }, dl = { 0, 0 };
-    void *raw = g_create_bmp(EW_FMT_RGBA, sz, dl, 1);
+    void *raw = g_create_bmp(EW_FMT_RGBA, sz, dl, frames);
     if (!raw) return NULL;
     XRect area = { 0, 0, w, h };
-    unsigned char *lk = g_lock_bmp(raw, 0, area, 0, 1);
-    if (lk) {
+    for (int f = 0; f < frames; f++) {
+        unsigned char *lk = g_lock_bmp(raw, f, area, 0, 1);
+        if (!lk) continue;
         unsigned char *px = *(unsigned char **)lk;
         int pitch_x = *(int *)(lk + 8), pitch_y = *(int *)(lk + 12);
         if (px && pitch_x > 0 && pitch_y > 0)
@@ -372,27 +411,33 @@ static void *make_icon(int w, int h, const unsigned char *src) {
 
 /* A copy of the menu data's vtable whose item count is 0, used while the stock Reload runs
  * (see MxBindableAbstractMenu_Reload): it clears the list and adds nothing. */
+static void *g_main_vmt;   /* N3 stock sidebar (DuThemedControlsMainMenu) */
 static void *g_fake_vmt[64];
 static int zero_count(void *o) { (void)o; return 0; }
 
 /* add_stock: DJI's own entries go in after ours (the stock Reload was run without them). */
-static void inject(void *self, void *menudata, int add_stock) {
+static void inject(void *self, void *menudata, int add_stock, int main_menu) {
     if (!g_nslots || !g_add_item || !g_new_str) return;
     void **md_vmt = *(void ***)menudata;
     int (*get_count)(void *) = (int (*)(void *))md_vmt[11];
     void *(*get_item)(void *, int) = (void *(*)(void *, int))md_vmt[12];
     int cnt = get_count(menudata);
     if (cnt < 1) return;
-    unsigned long *tmpl = get_item(menudata, cnt - 1);
+    /* Main menu (N3 sidebar): clone the first stock row; More menu: the last one (Wireless Streaming). */
+    unsigned long *tmpl = get_item(menudata, main_menu ? 0 : cnt - 1);
     if (!tmpl) return;
     void *item0 = get_item(menudata, 0);
     void *stock_bmp = item0 ? (void *)((unsigned long *)item0)[5] : NULL;
-    int iw = 0, ih = 0;
+    int iw = 0, ih = 0, frames = 1;
     if (stock_bmp) {
         iw = *(int *)((unsigned char *)stock_bmp + 56);
         ih = *(int *)((unsigned char *)stock_bmp + 60);
+        /* N3's main sidebar icons carry normal/selected frames; a one-frame bitmap
+         * disappears when its row is selected. */
+        frames = *(int *)((unsigned char *)stock_bmp + 52);
     }
     if (iw <= 0 || iw > 512 || ih <= 0 || ih > 512) { iw = 104; ih = 104; }
+    if (frames < 1 || frames > 8) frames = 1;
 
     for (int i = 0; i < g_nslots; i++) {
         slot_t *s = &g_slots[i];
@@ -405,7 +450,9 @@ static void inject(void *self, void *menudata, int add_stock) {
         void *sub = s->subtitle[0] ? g_new_str(s->subtitle) : NULL;
         if (sub) ((unsigned long *)s->act_data)[6] = (unsigned long)sub;
         int w = 0, h = 0;
-        void *icon = s->icon[0] && load_icon(s->icon, &w, &h) ? make_icon(w, h, g_icon_buf) : make_icon(iw, ih, NULL);
+        int loaded = s->icon[0] && load_icon(s->icon, &w, &h);
+        if (loaded && main_menu) shrink_icon(g_icon_buf, &w, &h, iw, ih);
+        void *icon = loaded ? make_icon(w, h, g_icon_buf, frames) : make_icon(iw, ih, NULL, frames);
         memcpy(s->item_data, tmpl, 256);
         unsigned long *d = (unsigned long *)s->item_data;
         d[4] = (unsigned long)s->act_data;
@@ -422,13 +469,44 @@ static void inject(void *self, void *menudata, int add_stock) {
         }
     if (g_set_noi) g_set_noi(self, 0);
     if (g_postreload) g_postreload(self);
+    static int logged_main, logged_more;
+    if (main_menu ? !logged_main : !logged_more) {
+        if (main_menu) logged_main = 1; else logged_more = 1;
+        TG_LOG(H, TG_INFO, "menu: injected %d core entr%s into %s (%d stock item%s, icons %dx%d)", g_nslots,
+               g_nslots == 1 ? "y" : "ies", main_menu ? "the main sidebar" : "the More menu", cnt, cnt == 1 ? "" : "s", iw, ih);
+    }
+}
+
+__attribute__((visibility("default")))
+void MxBindableAbstractMenu_Reload(void *self);
+
+/* On N3 libew_gls.so is dlopen'd RTLD_LOCAL (possibly after tg_mod_init), so resolve lazily
+ * on first Reload as well as at init. */
+static void resolve_ew(void) {
+    if (!g_orig_reload) g_orig_reload = (reload_fn)tg_sym_next("MxBindableAbstractMenu_Reload", (const void *)MxBindableAbstractMenu_Reload);
+    if (!g_more_menu_vmt) g_more_menu_vmt = tg_sym("__vmt_DuThemedControlsMoreMenu");
+    if (!g_main_vmt) g_main_vmt = tg_sym("__vmt_DuThemedControlsMainMenu");
+    if (!g_add_item) g_add_item = (add_item_fn)tg_sym("MxBindableAbstractMenu_AddItemFromData");
+    if (!g_postreload) g_postreload = (postreload_fn)tg_sym("MxBindableAbstractMenu_Postreload");
+    if (!g_set_noi) g_set_noi = (set_noi_fn)tg_sym("CoreVerticalList_OnSetNoOfItems");
+    if (!g_new_str) g_new_str = (new_str_fn)tg_sym("EwNewStringAnsi");
+    if (!g_create_bmp) g_create_bmp = (create_bmp_fn)tg_sym("EwCreateBitmap");
+    if (!g_lock_bmp) g_lock_bmp = (lock_bmp_fn)tg_sym("EwLockBitmap");
+    if (!g_unlock_bmp) g_unlock_bmp = (unlock_bmp_fn)tg_sym("EwUnlockBitmap");
+    if (!g_new_obj) g_new_obj = (new_obj_fn)tg_sym("EwNewObjectIndirect");
+    if (!g_vmt_res_bmp) g_vmt_res_bmp = tg_sym("__vmt_ResourcesBitmap");
 }
 
 __attribute__((visibility("default")))
 void MxBindableAbstractMenu_Reload(void *self) {
-    if (!g_orig_reload) g_orig_reload = (reload_fn)dlsym(RTLD_NEXT, "MxBindableAbstractMenu_Reload");
+    if (!g_orig_reload || !g_more_menu_vmt || !g_main_vmt) resolve_ew();
     if (!g_orig_reload) return;
-    if (!g_more_menu_vmt || *(void **)self != g_more_menu_vmt) { g_orig_reload(self); return; }
+    /* The N3 has no More menu (its ZV300Glasses_IsMoreMenuSupported returns 0): our entries go
+     * into the main sidebar, DuThemedControlsMainMenu. */
+    void *vmt = *(void **)self;
+    int is_more = vmt == g_more_menu_vmt, is_main = g_main_vmt && vmt == g_main_vmt &&
+        !strcmp(TG_PLATFORM, "zv300");
+    if (!is_more && !is_main) { g_orig_reload(self); return; }
     void *menudata = (void *)((unsigned long *)self)[73];
     if (menudata && g_nslots && g_add_item && g_new_str) {
         /* Our entries go above DJI's (Wireless Streaming comes last). The stock Reload clears
@@ -441,27 +519,17 @@ void MxBindableAbstractMenu_Reload(void *self) {
         g_orig_reload(self);
         *(void ***)menudata = real;
         void *now = (void *)((unsigned long *)self)[73];
-        if (now) inject(self, now, now == menudata);
+        if (now) inject(self, now, now == menudata, is_main);
         return;
     }
     g_orig_reload(self);
-    if (menudata) inject(self, menudata, 0);
+    if (menudata) inject(self, menudata, 0, is_main);
 }
 
 __attribute__((visibility("default")))
 int tg_mod_init(const tg_host *host) {
     H = host;
-    g_orig_reload = (reload_fn)dlsym(RTLD_NEXT, "MxBindableAbstractMenu_Reload");
-    g_more_menu_vmt = dlsym(RTLD_DEFAULT, "__vmt_DuThemedControlsMoreMenu");
-    g_add_item = (add_item_fn)dlsym(RTLD_DEFAULT, "MxBindableAbstractMenu_AddItemFromData");
-    g_postreload = (postreload_fn)dlsym(RTLD_DEFAULT, "MxBindableAbstractMenu_Postreload");
-    g_set_noi = (set_noi_fn)dlsym(RTLD_DEFAULT, "CoreVerticalList_OnSetNoOfItems");
-    g_new_str = (new_str_fn)dlsym(RTLD_DEFAULT, "EwNewStringAnsi");
-    g_create_bmp = (create_bmp_fn)dlsym(RTLD_DEFAULT, "EwCreateBitmap");
-    g_lock_bmp = (lock_bmp_fn)dlsym(RTLD_DEFAULT, "EwLockBitmap");
-    g_unlock_bmp = (unlock_bmp_fn)dlsym(RTLD_DEFAULT, "EwUnlockBitmap");
-    g_new_obj = (new_obj_fn)dlsym(RTLD_DEFAULT, "EwNewObjectIndirect");
-    g_vmt_res_bmp = dlsym(RTLD_DEFAULT, "__vmt_ResourcesBitmap");
+    resolve_ew();
     if (!g_more_menu_vmt || !g_add_item || !g_new_str)
         TG_LOG(H, TG_WARN, "EW menu symbols missing (vmt %p add %p); entries will not show",
                g_more_menu_vmt, (void *)g_add_item);

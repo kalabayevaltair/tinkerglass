@@ -27,16 +27,18 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: ./tg dev build --core-only --no-cache
-      - run: ./tg web --build --bundle="$(ls out/tinkerglass-*.zip)"
+      - run: pnpm tg dev build --core-only --no-cache && pnpm tg dev build --core-only --no-cache --platform=zv300
+      - run: pnpm tg web --build --bundle="$(ls out/tinkerglass-*.zip | paste -sd, -)"
         env:
           VITE_TG_MOD_PROXY: ${{ vars.MOD_PROXY_URL }}
-      # the bundle the site serves carries the release's version (the tag's, or package.json's when run by hand)
+      # every bundle the site serves carries the release's version (the tag's, or package.json's when run by hand)
       - name: Bundle version is the release's
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then want="${GITHUB_REF_NAME#v}"; else want="$(node -p 'require("./package.json").version')"; fi
-          got="$(unzip -p host/web/build/bundle/tinkerglass.zip bundle.json | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).version')"
-          if [ "$got" != "$want" ]; then echo "::error::the site's bundle has version $got, the release is $want"; exit 1; fi
+          for zip in host/web/build/bundle/tinkerglass.zip host/web/build/bundle/tinkerglass-zv300.zip; do
+            got="$(unzip -p "$zip" bundle.json | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).version')"
+            if [ "$got" != "$want" ]; then echo "::error::$zip has version $got, the release is $want"; exit 1; fi
+          done
       - name: Check the production site's offline assets and manifest
         run: ./node_modules/.bin/tsx --test host/web/test/site.test.ts
         env:

@@ -3,7 +3,7 @@
 # Each PR gets its own origin, https://pr-<n>.pr-previews.tinkerglass.org/app/, so a
 # preview never shares the browser's USB permission or stored ADB key with
 # production or with another PR. Every push updates the same address, the same
-# PR comment. Without it, `./tg web --pr=<n>` serves a PR's site locally.
+# PR comment. Without it, `pnpm tg web --pr=<n>` serves a PR's site locally.
 #
 # Setup (done once):
 #   1. A Worker "tinkerglass-previews", never the production one ("tinkerglass"), with the

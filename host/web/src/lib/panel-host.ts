@@ -2,10 +2,19 @@ import { device } from "#core/contract.ts";
 import type { FileEntry } from "#core/bundle.ts";
 import type { Manifest } from "#core/mod/manifest.ts";
 
-export interface PanelVideo {
+export interface PanelStream {
   send(bytes: Uint8Array): Promise<void>;
   recv(): Promise<Uint8Array>;
   close(): Promise<void>;
+}
+
+export interface PanelCaptureOptions { fps: number; width: number; height: number }
+
+/** A screen capture the app made for the panel: the panel gets its frames, never the stream. */
+export interface PanelCaptureSource {
+  frames: ReadableStream<VideoFrame>;   // closes when the capture ends
+  frameRate: number | null;
+  stop(): void;
 }
 
 export interface PanelOperations {
@@ -20,15 +29,19 @@ export interface PanelOperations {
   getPreference(key: string): Promise<string | null>;
   setPreference(key: string, value: string): Promise<void>;
   requestRestart(): Promise<boolean>;
-  launch(index: number, args: string[]): Promise<void>;
-  openVideo(): Promise<PanelVideo>;
+  launch(index: number, args: string[]): Promise<{ pid: number }>;
+  openStream(pid: number): Promise<PanelStream>;
+  startCapture(opts: PanelCaptureOptions): Promise<PanelCaptureSource>;
 }
+
+type Emit = (message: Record<string, unknown>, transfer: Transferable[]) => void;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 const has = (value: object, key: string) => Object.hasOwn(value, key);
 const MAX_PENDING = 8;
-const MAX_VIDEO_BYTES = 4 * 1024 * 1024;
+const MAX_CAPTURE_IN_FLIGHT = 4;   // frames posted to the panel and not yet received
+const MAX_STREAM_BYTES = 4 * 1024 * 1024;
 const MAX_PREFERENCES_LENGTH = 4096;
 const PREFERENCE_KEY = /^[a-zA-Z0-9_-]{1,64}$/;
 
@@ -78,19 +91,24 @@ export function installedPanelAsset(id: string, files: FileEntry[], path: string
 /** The panel operations of one installed mod, scoped to its manifest; panels may use all of them. */
 export class PanelSession {
   private closed = false;
-  private video: PanelVideo | null = null;
-  private videoOpening = false;
-  private videoOpened: Promise<void> | null = null;
-  private videoClosing: Promise<void> | null = null;
-  private videoStop: Promise<void> | null = null;
-  private videoCancel = false;
+  private stream: PanelStream | null = null;
+  private streamOpening = false;
+  private streamOpened: Promise<void> | null = null;
+  private streamClosing: Promise<void> | null = null;
+  private streamStop: Promise<void> | null = null;
+  private streamCancel = false;
   private closing: Promise<void> | null = null;
-  private videoReading = false;
-  private videoWriting = false;
+  private streamReading = false;
+  private streamWriting = false;
+  private capture: { id: number; source: PanelCaptureSource; reader: ReadableStreamDefaultReader<VideoFrame>; inFlight: number } | null = null;
+  /** The capture whose start is waiting for the browser, and whether the panel stopped it meanwhile. */
+  private captureOpening: number | null = null;
+  private captureCancelled = false;
 
   constructor(
     private readonly manifest: Manifest,
     private readonly ops: PanelOperations,
+    private readonly emit: Emit = () => { throw new Error("no channel for panel events"); },
   ) {}
 
   private slot(value: unknown): { name: string; max: number } {
@@ -106,9 +124,9 @@ export class PanelSession {
   }
 
   async request(method: string, params: unknown): Promise<unknown> {
-    // a panel's teardown may still close its video after the session ended; everything else is refused
+    // a panel's teardown may still close its stream after the session ended; everything else is refused
     if (this.closed) {
-      if (method === "video.close") return null;
+      if (method === "stream.close") return null;
       throw new Error("panel closed");
     }
     if (!isRecord(params)) throw new Error("invalid request parameters");
@@ -179,72 +197,134 @@ export class PanelSession {
             !Array.isArray(params.args) || params.args.length > 8 ||
             params.args.some((arg) => typeof arg !== "string" || !/^[A-Za-z0-9._,:=/+-]{1,64}$/.test(arg)))
           throw new Error("invalid launch request");
-        await this.ops.launch(params.index, params.args);
-        return null;
+        return { pid: (await this.ops.launch(params.index, params.args)).pid };
       }
-      case "video.open": {
-        if (this.video || this.videoOpening || this.videoStop) throw new Error("video already open");
-        this.videoOpening = true;
+      case "stream.open": {
+        const pid = params.pid ?? 0;
+        if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid < 0 || pid > 0xffffffff)
+          throw new Error("invalid stream pid");
+        if (this.stream || this.streamOpening || this.streamStop) throw new Error("stream already open");
+        this.streamOpening = true;
         let finished!: () => void;
-        this.videoOpened = new Promise((resolve) => { finished = resolve; });
+        this.streamOpened = new Promise((resolve) => { finished = resolve; });
         try {
-          const video = await this.ops.openVideo();
-          if (this.closed || this.videoCancel) { await this.releaseVideo(video); throw new Error("video opening cancelled"); }
-          this.video = video;
-        } finally { this.videoOpening = false; finished(); }
+          const stream = await this.ops.openStream(pid);
+          if (this.closed || this.streamCancel) { await this.releaseStream(stream); throw new Error("stream opening cancelled"); }
+          this.stream = stream;
+        } finally { this.streamOpening = false; finished(); }
         return null;
       }
-      case "video.send": {
-        if (!this.video || this.videoWriting) throw new Error("video not open or write pending");
-        if (!(params.bytes instanceof Uint8Array) || params.bytes.byteLength > MAX_VIDEO_BYTES)
-          throw new Error("invalid video payload");
-        this.videoWriting = true;
-        try { await this.video.send(params.bytes); } finally { this.videoWriting = false; }
+      case "stream.send": {
+        if (!this.stream || this.streamWriting) throw new Error("stream not open or write pending");
+        if (!(params.bytes instanceof Uint8Array) || params.bytes.byteLength > MAX_STREAM_BYTES)
+          throw new Error("invalid stream payload");
+        this.streamWriting = true;
+        try { await this.stream.send(params.bytes); } finally { this.streamWriting = false; }
         return null;
       }
-      case "video.recv": {
-        if (!this.video || this.videoReading) throw new Error("video not open or read pending");
-        this.videoReading = true;
+      case "stream.recv": {
+        if (!this.stream || this.streamReading) throw new Error("stream not open or read pending");
+        this.streamReading = true;
         try {
-          const bytes = await this.video.recv();
-          if (bytes.byteLength > MAX_VIDEO_BYTES) throw new Error("video response too large");
+          const bytes = await this.stream.recv();
+          if (bytes.byteLength > MAX_STREAM_BYTES) throw new Error("stream response too large");
           return bytes;
-        } finally { this.videoReading = false; }
+        } finally { this.streamReading = false; }
       }
-      case "video.close":
-        await this.stopVideo();
+      case "stream.close":
+        await this.stopStream();
+        return null;
+      case "capture.start": {
+        const { fps, width, height } = params;
+        const id = params.capture;
+        if (!Number.isSafeInteger(id) || (id as number) < 1) throw new Error("invalid capture request");
+        if (!Number.isSafeInteger(fps) || !Number.isSafeInteger(width) || !Number.isSafeInteger(height) ||
+            (fps as number) < 1 || (fps as number) > 240 ||
+            (width as number) < 1 || (width as number) > 7680 || (height as number) < 1 || (height as number) > 4320)
+          throw new Error("invalid capture request");
+        if (this.capture || this.captureOpening !== null) throw new Error("capture already running");
+        this.captureOpening = id as number;
+        this.captureCancelled = false;
+        let source: PanelCaptureSource;
+        try {
+          source = await this.ops.startCapture({ fps: fps as number, width: width as number, height: height as number });
+        } finally { this.captureOpening = null; }
+        if (this.closed) { source.stop(); throw new Error("panel closed"); }
+        if (this.captureCancelled) { source.stop(); throw new Error("capture stopped"); }
+        this.capture = { id: id as number, source, reader: source.frames.getReader(), inFlight: 0 };
+        void this.pump(this.capture);
+        // the panel's clock differs from this page's: it needs the origin to compare frame timestamps
+        return { frameRate: source.frameRate, timeOrigin: performance.timeOrigin };
+      }
+      case "capture.stop":
+        // a stop belongs to one capture: a late one must not end its successor
+        if (this.capture?.id === params.capture) this.stopCapture();
+        // one still waiting for the browser is stopped as soon as it arrives
+        else if (this.captureOpening !== null && this.captureOpening === params.capture) this.captureCancelled = true;
         return null;
       default:
         throw new Error("unknown panel operation");
     }
   }
-  private async releaseVideo(video: PanelVideo): Promise<void> {
-    const closing = video.close();
-    this.videoClosing = closing;
-    try { await closing; } finally { if (this.videoClosing === closing) this.videoClosing = null; }
+  private async pump(capture: NonNullable<PanelSession["capture"]>): Promise<void> {
+    try {
+      for (;;) {
+        const { value, done } = await capture.reader.read();
+        if (done) break;
+        if (this.capture !== capture) { value.close(); break; }
+        // a panel that does not receive frames must not make this page queue them
+        if (capture.inFlight >= MAX_CAPTURE_IN_FLIGHT) { value.close(); continue; }
+        try { this.emit({ version: 1, event: "capture.frame", capture: capture.id, frame: value }, [value]); }
+        catch (error) { value.close(); throw error; }
+        capture.inFlight++;
+      }
+    } catch { /* the panel went away, or the capture failed: both end it */ }
+    if (this.capture !== capture) return;
+    this.stopCapture();
+    try { this.emit({ version: 1, event: "capture.end", capture: capture.id }, []); } catch { /* the panel went away */ }
   }
 
-  private stopVideo(): Promise<void> {
-    if (this.videoStop) return this.videoStop;
-    this.videoCancel = true;
+  /** The panel received a frame of this capture. */
+  frameReceived(id: unknown): void {
+    if (this.capture && this.capture.id === id && this.capture.inFlight > 0) this.capture.inFlight--;
+  }
+
+  private stopCapture(): void {
+    const capture = this.capture;
+    if (!capture) return;
+    this.capture = null;
+    capture.source.stop();
+    void capture.reader.cancel().catch(() => {});
+  }
+
+  private async releaseStream(stream: PanelStream): Promise<void> {
+    const closing = stream.close();
+    this.streamClosing = closing;
+    try { await closing; } finally { if (this.streamClosing === closing) this.streamClosing = null; }
+  }
+
+  private stopStream(): Promise<void> {
+    if (this.streamStop) return this.streamStop;
+    this.streamCancel = true;
     const stop = (async () => {
-      await this.videoOpened;
-      const video = this.video;
-      this.video = null;
-      if (video) await this.releaseVideo(video);
-      if (this.videoClosing) await this.videoClosing;
+      await this.streamOpened;
+      const stream = this.stream;
+      this.stream = null;
+      if (stream) await this.releaseStream(stream);
+      if (this.streamClosing) await this.streamClosing;
     })();
-    this.videoStop = stop;
+    this.streamStop = stop;
     return stop.finally(() => {
-      if (this.videoStop === stop) this.videoStop = null;
-      this.videoCancel = false;
+      if (this.streamStop === stop) this.streamStop = null;
+      this.streamCancel = false;
     });
   }
 
   close(): Promise<void> {
     if (this.closing) return this.closing;
     this.closed = true;
-    this.closing = this.stopVideo();
+    this.stopCapture();
+    this.closing = this.stopStream();
     return this.closing;
   }
 }
@@ -262,12 +342,19 @@ export class PanelHost {
     ops: PanelOperations,
     private readonly onclose?: () => void,
   ) {
-    this.session = new PanelSession(manifest, ops);
+    this.session = new PanelSession(manifest, ops, (message, transfer) => {
+      if (this.closed) throw new Error("panel closed");
+      this.port.postMessage(message, transfer);
+    });
     port.onmessage = (event: MessageEvent<unknown>) => { void this.receive(event.data); };
     port.start();
   }
 
   private async receive(message: unknown): Promise<void> {
+    if (!this.closed && isRecord(message) && message.version === 1 && message.event === "capture.received") {
+      this.session.frameReceived(message.capture);
+      return;
+    }
     if (this.closed || !isRecord(message) || message.version !== 1 ||
         !Number.isSafeInteger(message.id) || typeof message.id !== "number" || message.id < 1 ||
         typeof message.method !== "string" || message.method.length > 32) return;
@@ -278,7 +365,7 @@ export class PanelHost {
       return;
     }
     if (this.pending.has(id)) return;
-    if (this.pending.size >= MAX_PENDING) {
+    if (this.pending.size >= MAX_PENDING && message.method !== "capture.stop") {
       this.port.postMessage({ version: 1, id, ok: false, error: "too many requests" });
       return;
     }

@@ -6,7 +6,7 @@ import { connect, createServer, type Socket } from "node:net";
 import { Writable } from "node:stream";
 import { finished } from "node:stream/promises";
 import { device } from "../../core/src/contract.ts";
-import { Role, type Pipe } from "../../core/src/link.ts";
+import { connectLink, Role, type Pipe } from "../../core/src/link.ts";
 import { discover, DISCOVERY_PORT, type Endpoint } from "./discover.ts";
 import { startCast, type Cast } from "../../../mods/screencast/web/cast.ts";
 import { Health, healthLine } from "../../../mods/screencast/web/health.ts";
@@ -246,6 +246,9 @@ async function goggles(serial?: string): Promise<USBDevice> {
 export async function screencast(o: ScreencastOpts): Promise<string> {
   const networked = !!o.host || !!o.discover;
   const usb = networked ? undefined : await goggles(o.serial);
+  // over USB this program's one connection (the highest free link interface: the web app takes
+  // only the first); the stream goes on it
+  const link = usb ? await connectLink(usb, Role.CLI, "tg screencast", { order: "last-first" }).catch(async (e) => { await usb.close().catch(() => {}); throw e; }) : undefined;
   const pipe = networked ? await openBridge(o) : undefined;
   const health = new Health(false);
   const out: { sink?: Sink } = {};       // made at the first frame, when its format is known
@@ -257,7 +260,7 @@ export async function screencast(o: ScreencastOpts): Promise<string> {
   let dropping = false;
   try {
     cast = await startCast({
-      usb, pipe, role: Role.CLI, client: "tg screencast", want: o.want, onLog: o.log, health,
+      link, pipe, want: o.want, onLog: o.log, health,
       onFrame: (data, info, _pts, au) => {
         const s = (out.sink ??= makeSink(o, info, fail, stopped)).stream;
         if (dropping && s.writableLength <= BACKLOG_BYTES / 2 && (!au || au.key)) dropping = false;
@@ -266,6 +269,7 @@ export async function screencast(o: ScreencastOpts): Promise<string> {
       },
     });
   } catch (e) {
+    await link?.close().catch(() => {});
     await usb?.close().catch(() => {});
     await pipe?.close().catch(() => {});
     throw e;
@@ -285,6 +289,7 @@ export async function screencast(o: ScreencastOpts): Promise<string> {
   process.off("SIGINT", interrupt);
   process.off("SIGTERM", interrupt);
   await out.sink?.close();
+  await link?.close().catch(() => {});
   await usb?.close().catch(() => {});
   if (running.failed()) failure ||= why;
   if (failure) throw new Error(failure);

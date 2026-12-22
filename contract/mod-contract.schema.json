@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tinkerglass.org/contract/mod-contract.schema.json",
   "title": "tinkerglass mod contract.json",
-  "description": "A mod's own device paths, file names and limits: blocks of named values. The build generates gen/tg_<id>_contract.h from it, one TG_<BLOCK>_<KEY> define per value; TypeScript imports the JSON. Keys starting with $ are comments. A string is printable ASCII: it becomes a C string literal.",
+  "description": "A mod's own device paths, file names and limits: blocks of named values. A value may instead map platform IDs (zv902, zv300) to values; the build emits the one for its target platform (TG_PLATFORM, default contract/device.json's). The build generates gen/tg_<id>_contract.h from it, one TG_<BLOCK>_<KEY> define per value; TypeScript imports the JSON. Keys starting with $ are comments. A string is printable ASCII: it becomes a C string literal.",
   "type": "object",
   "patternProperties": {
     "^\\$": true,
@@ -10,20 +10,34 @@
       "type": "object",
       "patternProperties": {
         "^\\$": true,
-        "^[a-z0-9][a-z0-9_]{0,47}$": {
-          "anyOf": [
-            { "$ref": "#/$defs/text" },
-            { "type": "number" },
-            { "type": "array", "items": { "$ref": "#/$defs/text" } },
-            { "type": "array", "items": { "type": "number" } }
-          ]
-        }
+        "^[a-z0-9][a-z0-9_]{0,47}$": { "$ref": "#/$defs/value" }
       },
       "additionalProperties": false
     }
   },
   "additionalProperties": false,
   "$defs": {
-    "text": { "type": "string", "pattern": "^[\\x20-\\x7e]*$" }
+    "text": { "type": "string", "pattern": "^[\\x20-\\x7e]*$" },
+    "scalar": {
+      "anyOf": [
+        { "$ref": "#/$defs/text" },
+        { "type": "number" },
+        { "type": "array", "items": { "$ref": "#/$defs/text" } },
+        { "type": "array", "items": { "type": "number" } }
+      ]
+    },
+    "value": {
+      "anyOf": [
+        { "$ref": "#/$defs/scalar" },
+        {
+          "type": "object",
+          "minProperties": 1,
+          "patternProperties": {
+            "^[a-z][a-z0-9_]{0,31}$": { "$ref": "#/$defs/scalar" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
   }
 }

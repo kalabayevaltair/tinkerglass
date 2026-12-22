@@ -349,7 +349,7 @@ describe("hub under tgd", () => {
     writeFileSync(join(st, "index"), lines.join("\n") + "\n");
     const env = { ...fakeEnv(dir), TG_RUN_ROOT: join(dir, "data/tinkerglass/run") };
     const c = spawnSync(TGD, ["commit", "/data/tinkerglass/stage"], { env, encoding: "utf8" });
-    assert.match(c.stdout, /"ok":true/, c.stdout + c.stderr);
+    assert.equal(c.status, 0, c.stdout + c.stderr);
     return { dir, env };
   }
 
@@ -370,7 +370,7 @@ describe("hub under tgd", () => {
     const b = client(r, "b", "hold");
     await until(() => held(b) >= 50, 6000, "streaming from the new hub");
     assert.equal(mcu(r), "on");
-    assert.match(spawnSync(TGD, ["stop"], { env: r.env, encoding: "utf8" }).stdout, /"ok":true/);
+    assert.equal(spawnSync(TGD, ["stop"], { env: r.env, encoding: "utf8" }).status, 0);
     await exited(s);
     assert.equal(mcu(r), "off", "the session's end stopped the stream");
     assert.deepEqual([starts(r), stops(r)], [2, 2]);
@@ -390,7 +390,7 @@ describe("hub under tgd", () => {
     // Stop the session while simultaneously killing the hub so tgd's cores_finish() must run --usb-restore.
     process.kill(hubPid, "SIGSTOP");
     const stop = spawnSync(TGD, ["stop"], { env: r.env, encoding: "utf8" });
-    assert.match(stop.stdout, /"ok":true/);
+    assert.equal(stop.status, 0, stop.stdout + stop.stderr);
     await exited(s);
     assert.equal(usbRole(r), "peripheral", "tgd restored peripheral via --usb-restore");
     assert.ok(!usbMarker(r), "usb_host marker removed after restore");
@@ -430,7 +430,7 @@ describe("hub: USB host provider", () => {
     await stopHub(h);
   });
 
-  test("conflicts refused with TG_HUB_E_BUSY: second subscriber, video.lock, and active PC host", async () => {
+  test("conflicts refused with TG_HUB_E_BUSY: second subscriber and active PC host", async () => {
     const r = makeRoot();
     setUsb(r, { otg_state_str: "peripheral", android0_state: "CONFIGURED", vbus_state: "1" });
     const h = await startHub(r);
@@ -440,26 +440,15 @@ describe("hub: USB host provider", () => {
     assert.match(out, /usb_acquire -10 resource busy/);
     assert.deepEqual(usbLog(r), []);
 
-    // 2. video.lock held (pcdisplay / screencast)
+    // 2. Exclusive second subscriber while first holds lease
     setUsb(r, { android0_state: "DISCONNECTED" });
-    const vid = client(r, "pcdisplay", "lock-video");
-    await until(() => /locked\n/.test(vid.out()), 2000, "video.lock acquired");
-    out = await run(r, "bfconfig", "usb-try");
-    assert.match(out, /usb_acquire -10 resource busy/);
-    assert.deepEqual(usbLog(r), []);
-    vid.p.kill("SIGKILL");
-    await exited(vid.p);
-
-    // 3. Exclusive second subscriber while first holds lease, AND video.lock held by hub until restore completes
     const holder = client(r, "bf1", "usb-hold");
     await until(() => /usb role=3 /.test(holder.out()), 3000, "bf1 holds host");
-    assert.match(await run(r, "pcdisplay", "try-lock-video"), /busy\n/, "hub holds video.lock during USB host lease");
     out = await run(r, "bf2", "usb-try");
     assert.match(out, /usb_acquire -10 resource busy/);
     holder.p.kill("SIGKILL");
     await exited(holder.p);
     await until(() => usbRole(r) === "peripheral" && !usbMarker(r), 3000, "restored after holder died");
-    assert.match(await run(r, "pcdisplay", "try-lock-video"), /locked\n/, "video.lock released after restore completes");
     await stopHub(h);
   });
 
@@ -531,7 +520,7 @@ describe("hub: USB host provider", () => {
     assert.equal(usbRole(r), "peripheral");
   });
 
-  test("failed UDC bind keeps marker, holds video.lock, refuses leases in retry state, and recovers once UDC binds", async () => {
+  test("failed UDC bind keeps marker, refuses leases in retry state, and recovers once UDC binds", async () => {
     const r = makeRoot({ TG_TEST_USB_SWITCH_MS: "250", TG_TEST_USB_RETRY_MS: "100" });
     setUsb(r, { otg_state_str: "peripheral", android0_state: "DISCONNECTED", vbus_state: "1", udc: "f9100000.usb" });
     const h = await startHub(r);
@@ -546,13 +535,11 @@ describe("hub: USB host provider", () => {
     await until(() => /peripheral restore incomplete/.test(log(r)), 3000, "entered USB_ST_RESTORE_RETRY");
 
     assert.ok(usbMarker(r), "recovery marker kept while UDC remains unbound");
-    assert.match(await run(r, "pcdisplay", "try-lock-video"), /busy\n/, "video.lock kept while UDC restore is incomplete");
     assert.match(await run(r, "bf2", "usb-try"), /usb_acquire -10 resource busy/, "new leases refused during retry state");
 
-    // Clear UDC fault -> retry binds UDC, clears marker, and releases video.lock
+    // Clear UDC fault -> retry binds UDC and clears marker
     rmSync(join(r.dir, "usb/fail"), { force: true });
     await until(() => !usbMarker(r) && read(r, "usb/udc").trim() === "f9100000.usb", 3000, "retry bound UDC and cleared marker");
-    assert.match(await run(r, "pcdisplay", "try-lock-video"), /locked\n/, "video.lock released after UDC bind succeeded");
     await stopHub(h);
 
     // Offline --usb-restore also fails (exit 1) and retains marker if UDC stays empty

@@ -2,6 +2,7 @@
   // The explicit "yes" for an untested firmware: at connect (before ADB is enabled over DUML)
   // or, when the connection came without that question, before the first install.
   import { app } from "#web/app.svelte.ts";
+  import { platformName } from "#core/contract.ts";
   import Icon from "./Icon.svelte";
   const q = $derived(app.fwQuestion!);
 </script>
@@ -11,11 +12,18 @@
     <span class="ico"><Icon name="alert" size={28} /></span>
     <h2 id="fw-title">{q.fw.version ? `Firmware ${q.fw.version} is not tested` : "This firmware could not be identified"}</h2>
     <div id="fw-body" class="stack tight">
-      <p>
-        tinkerglass is tested on firmware <strong>{q.fw.latest}</strong> only. On other versions the mods can crash the
-        goggles' menu (it comes back by itself), and parts may not work.
-      </p>
-      <p><strong>The safe choice:</strong> update the goggles to {q.fw.latest} with DJI Fly, then come back.</p>
+      {#if q.fw.latest}
+        <p>
+          tinkerglass is tested on firmware <strong>{q.fw.latest}</strong> only. On other versions the mods can crash the
+          goggles' menu (it comes back by itself), and parts may not work.
+        </p>
+        <p><strong>The safe choice:</strong> update the goggles to {q.fw.latest} with DJI Fly, then come back.</p>
+      {:else}
+        <p>
+          tinkerglass has no fully tested firmware for the <strong>{platformName(q.fw.platform)}</strong> yet. Mods can crash the
+          goggles' menu (it comes back by itself), and parts may not work.
+        </p>
+      {/if}
       {#if q.when === "connect"}
         <p class="small muted">Continuing only turns on the goggles' developer access over USB; nothing else changes until you install.</p>
       {:else}

@@ -14,7 +14,9 @@ export async function launchApp(dev: Device, name: string, args: string[] = [], 
   // no request replaces another
   const req = devPath("run", `${device.files.launch}host-${Date.now()}-${Math.floor(Math.random() * 1e9)}`);
   const aside = req.replace(/[^/]+$/, (base) => `.${base}`);
-  await dev.sh(`printf '%s\\n' ${shq(line)} > ${shq(aside)} && mv ${shq(aside)} ${shq(req)}`);
+  const wrote = await dev.sh(`printf '%s\\n' ${shq(line)} > ${shq(aside)} && mv ${shq(aside)} ${shq(req)}`);
+  if (wrote.code !== 0)
+    throw new Error(`could not write the launch request (${device.paths.run} missing or not writable): ${wrote.out.trim().slice(-160)}`);
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
     await sleep(100);

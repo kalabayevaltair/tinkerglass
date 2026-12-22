@@ -1,6 +1,7 @@
 // DUML framing and the ADB-enable packets (pure, no I/O). Ported from toolya's
 // Rust core; the CRC tables are generated (CRC-8/MAXIM, CRC-16/KERMIT shape
 // with DJI's seeds) and checked against the original test vectors.
+import type { BlackboxConfig } from "./contract.ts";
 
 const T8 = (() => {
   const t = new Uint8Array(256);
@@ -57,7 +58,55 @@ export function makePkt(dst: number, cmdSet: number, cmdId: number, payload: num
   return frame([HOST, dst, seq & 0xff, (seq >> 8) & 0xff, ack, cmdSet, cmdId, ...payload]);
 }
 
+/** Encode the dji_blackbox 19/31 payload: 01 02 00 <len> "foo;<cmd>" 00.
+ *  Rejects NUL and UTF-8 byte lengths over the 1-byte cap (254). */
+function blackboxPayload(cmd: string, cfg: BlackboxConfig, allowAny: boolean): Uint8Array {
+  if (cmd.includes("\0")) throw new RangeError("blackbox command must not contain NUL");
+  const client = new TextEncoder().encode(cfg.command_prefix + cmd);
+  if (client.length > cfg.max_client_bytes)
+    throw new RangeError(`blackbox client string exceeds ${cfg.max_client_bytes} bytes (${client.length})`);
+  if (!allowAny && !cfg.allowed_commands.includes(cmd))
+    throw new Error(`blackbox command not allowed: ${cmd}`);
+  const out = new Uint8Array(cfg.payload_prefix.length + 1 + client.length + 1);
+  out.set(cfg.payload_prefix, 0);
+  out[cfg.payload_prefix.length] = client.length;
+  out.set(client, cfg.payload_prefix.length + 1);
+  out[out.length - 1] = 0x00;
+  return out;
+}
+
+/** Encode the ADB-enable command payload; commands outside cfg.allowed_commands are refused. */
+export function blackboxCommandPayload(cmd: string, cfg: BlackboxConfig): Uint8Array {
+  return blackboxPayload(cmd, cfg, false);
+}
+
+/** dji_services shell payload for the two-domain /vendor push (arbitrary short shell command, same
+ *  254-byte client limit; callers build the command in vendorpush.ts). */
+export function blackboxServicePayload(cmd: string, cfg: BlackboxConfig): Uint8Array {
+  return blackboxPayload(cmd, cfg, true);
+}
+
+function blackboxFrame(cmd: string, seq: number, cfg: BlackboxConfig, allowAny: boolean): Uint8Array {
+  const payload = blackboxPayload(cmd, cfg, allowAny);
+  return frame([cfg.sender, cfg.target, seq & 0xff, (seq >> 8) & 0xff, cfg.cmd_type, cfg.cmd_set, cfg.cmd_id, ...payload]);
+}
+
+/** Build the dji_blackbox 19/31 DUML frame (sender 0x0a -> 0x5d, type 0x40; 0x2a times out). */
+export function blackboxCommandFrame(
+  cmd: string, seq: number, cfg: BlackboxConfig,
+): Uint8Array {
+  return blackboxFrame(cmd, seq, cfg, false);
+}
+
+/** dji_blackbox DUML frame for a dji_services service command (vendor push/remove). */
+export function blackboxServiceFrame(cmd: string, seq: number, cfg: BlackboxConfig): Uint8Array {
+  return blackboxFrame(cmd, seq, cfg, true);
+}
+
 export interface DumlPort { iface: number; epOut: number; epIn: number }
+
+// iface 4 (endpoints 0x04/0x85) answers DUML on real units; iface 1 is a fallback
+export const DUML_PORTS: DumlPort[] = [{ iface: 4, epOut: 4, epIn: 5 }, { iface: 1, epOut: 1, epIn: 1 }];
 
 export interface EnablePlan {
   handshake: Uint8Array[];
@@ -84,8 +133,7 @@ export function enablePlan(cmdId: number, scanIds: number[]): EnablePlan {
     enable: makePkt(WMS, CMDSET_WMS, cmdId, [0x01], 0x40, 0x2711),
     candidates: scanIds.filter((c) => c !== cmdId).map((c, i) => makePkt(WMS, CMDSET_WMS, c, [0x01], 0x40, 0x2712 + i)),
     expect: "</dji>",
-    // iface 4 (endpoints 0x04/0x85) answers DUML on real units; iface 1 is a fallback
-    ports: [{ iface: 4, epOut: 4, epIn: 5 }, { iface: 1, epOut: 1, epIn: 1 }],
+    ports: DUML_PORTS,
   };
 }
 

@@ -67,14 +67,21 @@ test("--stop waits for the bridge's lock to go, and says so when none held it", 
   await assert.rejects(stopServing(stuck.dev, 500), /did not stop/);
 });
 
-test("tg screencast --serve and --stop take only --serial, and not both", async () => {
-  await import("../src/commands.ts");
-  const { commands } = await import("../src/registry.ts");
-  const run = (flags: Record<string, string | true>, pos: string[] = []) =>
-    commands.screencast!.run({ cmd: "screencast", pos, flags: new Map(Object.entries(flags)), json: false }, () => {});
-  await assert.rejects(run({ serve: true, stop: true }), /not both/);
-  await assert.rejects(run({ serve: true, discover: true }), /--serve takes only --serial \(got --discover\)/);
-  await assert.rejects(run({ stop: true, out: "x" }), /--stop takes only --serial/);
-  await assert.rejects(run({ serve: "yes" }), /takes no value/);
-  await assert.rejects(run({ serve: true }, ["x"]), /unexpected screencast argument: x/);
+test("tg screencast --serve and --stop take only --adb/--serial, and not both", async () => {
+  const { main } = await import("../src/cli.ts");
+  const run = async (...argv: string[]) => {
+    const said: string[] = [];
+    const code = await main(["screencast", ...argv], (text) => { said.push(text); });
+    return { code, said: said.join("\n") };
+  };
+  for (const [argv, why] of [
+    [["--serve", "--stop"], /cannot be used with option/],
+    [["--serve", "--discover"], /--serve.*cannot be used with option.*--discover/],
+    [["--stop", "--out=x"], /--stop.*cannot be used with option.*--out/],
+    [["--serve", "x"], /too many arguments/],
+  ] as const) {
+    const r = await run(...argv);
+    assert.equal(r.code, 1, argv.join(" "));
+    assert.match(r.said, why, argv.join(" "));
+  }
 });

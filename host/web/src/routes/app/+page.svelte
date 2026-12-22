@@ -1,14 +1,20 @@
 <script lang="ts">
   import { afterNavigate } from "$app/navigation";
   import { app } from "#web/app.svelte.ts";
-  import ErrorNote from "#web/components/ErrorNote.svelte";
+  import UsbClaimNote from "#web/components/UsbClaimNote.svelte";
   import Connect from "#web/components/Connect.svelte";
   import FirmwareDialog from "#web/components/FirmwareDialog.svelte";
+  import RiskDialog from "#web/components/RiskDialog.svelte";
   import Icon from "#web/components/Icon.svelte";
   import Install from "#web/components/Install.svelte";
   import MarketplaceInstall from "#web/components/MarketplaceInstall.svelte";
+  import Message from "#web/components/Message.svelte";
   import Overview from "#web/components/Overview.svelte";
+  import UpdateRequired from "#web/components/UpdateRequired.svelte";
   import Working from "#web/components/Working.svelte";
+  import ReportButtons from "#web/components/ReportButtons.svelte";
+  import ErrorNote from "#web/components/ErrorNote.svelte";
+  import { WRITE_UNKNOWN } from "#web/app.svelte.ts";
 
   const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
   const webusb = typeof navigator !== "undefined" && "usb" in navigator && window.isSecureContext;
@@ -38,12 +44,25 @@
 <svelte:document onpointerdowncapture={blockedPress} />
 
 <section class="wrap stack page">
+  {#if app.writeUnknown}
+    <ErrorNote title="The goggles may still be writing" text={WRITE_UNKNOWN}>
+      <div class="row"><button onclick={() => void app.checkWrite()}><Icon name="refresh" size={16} /> Check status</button></div>
+      {#if app.writeCheckError}<p role="alert" style="color: var(--bad)">{app.writeCheckError}</p>{/if}
+    </ErrorNote>
+  {/if}
   <!-- the marketplace page shows it beside its buttons -->
+  <!-- the N3 needs that interface for every install and start, not only to connect (Connect shows its own) -->
+  {#if app.claimError !== null && app.screen === "overview"}<UsbClaimNote scroll />{/if}
   {#if app.error && app.screen !== "working" && app.screen !== "marketplace"}
-    <ErrorNote text={app.error} ondismiss={() => { app.error = null; }} />
+    <div class="note bad" role="alert">
+      <Icon name="alert" />
+      <strong>Something went wrong</strong>
+      <Message text={app.error} />
+      <div class="row"><button class="link" onclick={() => (app.error = null)}>Dismiss</button> <ReportButtons /></div>
+    </div>
   {/if}
 
-  {#if !webusb && !app.dev}
+  {#if !webusb && !app.g}
     <div class="stack unsupported">
       <span class="ico bad"><Icon name="unlink" size={24} /></span>
       {#if ios}
@@ -63,17 +82,14 @@
         computer, or in Chrome on an Android phone, plug in the goggles and click Connect. Nothing needs installing.</p>
 
       <h2>No such browser? Install with the command line</h2>
-      <p class="muted">The same install is available as a command, <code>tg</code>, from the
-        <a href="https://github.com/tinkerglass-org/tinkerglass">source repository</a>. You need
-        <a href="https://nodejs.org">Node.js</a> 24 or newer, <a href="https://pnpm.io">pnpm</a>, git and Android's
-        <code>adb</code> on a computer:</p>
-      <pre class="cmd">git clone https://github.com/tinkerglass-org/tinkerglass
-cd tinkerglass
-pnpm install
-./tg doctor     # checks this computer's tools and the goggles
-./tg adb        # turns on ADB over USB (the goggles on, plugged in)
-./tg install    # installs tinkerglass with its default mods</pre>
-      <p class="small muted">On Windows use <code>.\tg</code> instead of <code>./tg</code>. <code>tg status</code> shows what is
+      <p class="muted">The same install is available as a command, <code>tg</code>, from
+        <a href="https://www.npmjs.com/package/tinkerglass">npm</a>. You need <a href="https://nodejs.org">Node.js</a> 24 or newer
+        and Android's <code>adb</code> on a computer:</p>
+      <pre class="cmd">npm i -g tinkerglass
+tg doctor     # checks this computer's tools and the goggles
+tg adb        # turns on ADB over USB (the goggles on, plugged in)
+tg install    # installs the published release with its default mods</pre>
+      <p class="small muted"><code>tg status</code> shows what is
         installed, and <code>tg logs -f</code> follows the goggles' log. The CLI installs, updates and removes tinkerglass,
         starts and stops the mods and sets their options (<code>tg config</code>); the app in the browser stays the nicer way to
         manage and set up mods. Details: <a href="https://github.com/tinkerglass-org/tinkerglass/blob/main/docs/dev.md">docs/dev.md</a>.</p>
@@ -82,6 +98,8 @@ pnpm install
     <Connect />
   {:else if app.screen === "working"}
     <Working />
+  {:else if app.outdated}
+    <UpdateRequired />
   {:else if app.screen === "install"}
     <Install />
   {:else if app.screen === "marketplace"}
@@ -91,6 +109,7 @@ pnpm install
   {/if}
 </section>
 
+{#if app.riskQuestion}<RiskDialog />{/if}
 {#if app.fwQuestion}<FirmwareDialog />{/if}
 
 <style>

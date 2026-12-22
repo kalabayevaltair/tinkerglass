@@ -41,12 +41,17 @@ export interface Timeline {
   /** when a running session was stopped: the stock UI it brought back must settle before tgd
    *  stops it again */
   stoppedAt: number | null;
+  /** tgd writes /vendor or the boot trigger now (the dangerous write: no power-off) */
+  writing: boolean;
+  /** tgd's last log line while it works, and when it came */
+  detail: string | null;
+  detailAt: number;
 }
 
 export function timeline(steps: StepKey[], now: number, o: Partial<Timeline> = {}): Timeline {
   return {
     steps, startedAt: now, step: null, stepAt: now, upload: { done: 0, total: 0, firstAt: null, firstDone: 0 },
-    totalHint: null, priorRate: null, session: null, sessionAt: now, stoppedAt: null, ...o,
+    totalHint: null, priorRate: null, session: null, sessionAt: now, stoppedAt: null, writing: false, detail: null, detailAt: now, ...o,
   };
 }
 
@@ -64,7 +69,16 @@ export interface Estimate {
   rate: number | null;
   /** the mods run (early report), the full check is still to come */
   runningEarly: boolean;
+  /** "Install is taking longer than expected" once the current step is well past what it
+   *  usually takes; null otherwise */
+  slow: string | null;
+  /** the dangerous write runs: keep the goggles powered */
+  writing: boolean;
 }
+
+/** Seconds after which a step counts as slow (well past its usual time; the upload and the
+ *  health check by their own estimate). */
+export const SLOW_S = { check: 20, prepare: 30, commit: 60, start: SETTLE_S + 30, finish: 30 } as const;
 
 /** The step the core reports, as one of the shown steps ("finish" belongs to the health check). */
 const shown = (s: Step | null): StepKey | null => (s === "finish" ? "health" : s);
@@ -150,7 +164,12 @@ export function estimate(t: Timeline, now: number): Estimate {
   const fraction = remaining === null
     ? doneSteps / t.steps.length
     : Math.min(0.99, elapsed / Math.max(0.001, elapsed + (remaining as number)));
-  return { states, current: cur, fraction, remainingS: remaining, detail, rate, runningEarly };
+  const label = STEPS.find((x) => x.key === cur)?.label;
+  const late = cur === "upload" ? inStep > 30 && rate !== null && rate < 20_000
+    : cur === "health" ? (t.step === "finish" ? inStep > SLOW_S.finish : inStep > HEALTH_S + SETTLE_S + 30)
+    : cur ? inStep > SLOW_S[cur] : false;
+  const slow = late && label ? `${label} is taking longer than expected` : null;
+  return { states, current: cur, fraction, remainingS: remaining, detail: t.writing && t.detail ? t.detail : detail, rate, runningEarly, slow, writing: t.writing };
 }
 
 /** "about 40 s", "about 1 min 20 s"; null → null */

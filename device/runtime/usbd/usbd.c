@@ -1,12 +1,11 @@
 /*
  * tg-usbd: holds ep0 of tinkerglass' own USB functions. EXPERIMENTAL.
  *
- * Six FunctionFS functions, one interface each (Windows' composite driver
- * fails with code 10 on a function with several interfaces): control 0,
- * control 1 and video, and three placeholders. The two control interfaces are
- * identical and speak the same protocol; by convention control 0 is the web
- * app's (or tg's) and control 1 the PC app's, so both can be connected at
- * once. Video is the only interface with a different purpose. The placeholders
+ * Five FunctionFS functions, one interface each (Windows' composite driver
+ * fails with code 10 on a function with several interfaces): the two link
+ * interfaces and three placeholders. The link interfaces are identical (same
+ * protocol, no role per number): a host claims the lowest free one, so two
+ * programs can be connected at once. The placeholders
  * hold interfaces 5-7, where DJI's unused bulk functions sit in the stock mode:
  * DJI Assistant's driver claims 3-7 by number, and DJI's own functions there
  * would cost endpoints the controller does not have. They look like DJI's bulk
@@ -14,8 +13,7 @@
  * WinUSB there). init creates and mounts them and starts this service
  * (boot.rc, property dji.tinkerglass.usb); tgd switches the USB mode once the
  * endpoints exist. This process only writes the descriptors and drains ep0
- * events; the data endpoints (ep1 OUT, ep2 IN) belong to whoever serves that
- * role. It outlives sessions (tgd's stop leaves it alone). If it exits, the
+ * events; the data endpoints (ep1 OUT, ep2 IN) belong to core.link. It outlives sessions (tgd's stop leaves it alone). If it exits, the
  * functions pause (mounted no_disconnect) and init starts it again; the
  * restart's reopen of ep0 makes the kernel unbind the gadget, so a restarted
  * tg-usbd binds the mode again (about 2 s without USB, ADB too).
@@ -50,16 +48,15 @@
 
 
 /* protocol 0: a placeholder. Placeholders come first: they have no ep1/ep2 files, so tgd's
- * readiness check (control and video ep2 exist) only covers them if their descriptors are
+ * readiness check (the link interfaces' ep2 exist) only covers them if their descriptors are
  * written before the others'. */
 struct role { const char *name, *label; uint8_t protocol; };
 static const struct role ROLES[] = {
     { TG_USB_PLACEHOLDERS_IF5, "BULK Interface", 0 },   /* the string of DJI's bulk interfaces */
     { TG_USB_PLACEHOLDERS_IF6, "BULK Interface", 0 },
     { TG_USB_PLACEHOLDERS_IF7, "BULK Interface", 0 },
-    { TG_USB_FUNCTIONS_CONTROL0, "tinkerglass control 0", TG_USB_PROTOCOLS_CONTROL0 },   /* usually the web app */
-    { TG_USB_FUNCTIONS_CONTROL1, "tinkerglass control 1", TG_USB_PROTOCOLS_CONTROL1 },   /* usually the PC app */
-    { TG_USB_FUNCTIONS_VIDEO, "tinkerglass video", TG_USB_PROTOCOLS_VIDEO },
+    { TG_USB_FUNCTIONS_LINK0, "tinkerglass link", TG_USB_LINK_PROTOCOL },
+    { TG_USB_FUNCTIONS_LINK1, "tinkerglass link", TG_USB_LINK_PROTOCOL },
 };
 #define NROLES (int)(sizeof ROLES / sizeof ROLES[0])
 
@@ -145,7 +142,7 @@ static void rebind_after_restart(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 3 && !strcmp(argv[1], "--dump")) {      /* --dump <role 0..5>: descriptors, then strings */
+    if (argc == 3 && !strcmp(argv[1], "--dump")) {      /* --dump <role 0..4>: descriptors, then strings */
         int i = argv[2][0] - '0';
         if (i < 0 || i >= NROLES) return 2;
         struct buf d, s;
@@ -166,7 +163,7 @@ int main(int argc, char **argv) {
         if (write(fd, s.b, s.n) != (ssize_t)s.n) { tgc_log('E', "usbd", "%s: strings: %s", ROLES[i].name, strerror(errno)); return 1; }
         fds[i] = (struct pollfd){ .fd = fd, .events = POLLIN };
     }
-    tgc_log('I', "usbd", "functions ready: placeholders 5-7, control 0, control 1, video");
+    tgc_log('I', "usbd", "functions ready: placeholders 5-7, link 0, link 1");
     rebind_after_restart();
     for (;;) {
         if (poll(fds, NROLES, -1) < 0) { if (errno == EINTR) continue; tgc_log('E', "usbd", "poll: %s", strerror(errno)); return 1; }

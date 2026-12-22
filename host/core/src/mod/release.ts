@@ -1,11 +1,37 @@
-import { lte, major, valid } from "semver";
+import { lte, major, prerelease, valid } from "semver";
 import { strFromU8, strToU8, Unzip, UnzipInflate, UnzipPassThrough, zipSync } from "fflate";
 import { sha256Hex, type FileEntry } from "../bundle.ts";
-import { device } from "../contract.ts";
+import { device, KNOWN_PLATFORMS } from "../contract.ts";
 import { validateManifest, type Manifest } from "./manifest.ts";
 import { validateReleaseSchema } from "../schema.ts";
 
 export const MOD_RELEASE_ASSET = "tinkerglass-mod.zip";
+
+/** The release asset with the build for one goggles model; the Goggles 3's keeps the name from before there were others. */
+export const modReleaseAsset = (platform: string): string =>
+  platform === device.platform ? MOD_RELEASE_ASSET : `tinkerglass-mod-${platform}.zip`;
+
+/** The manifests of a mod's archives, one for each goggles model. A build has one model's addresses and limits compiled
+ *  in, so its archive names that model only: every reader then refuses it on the others. */
+export function platformManifests(manifest: Manifest, only?: string): { platform: string; manifest: Manifest }[] {
+  if (manifest.schema !== 3) throw new Error("standalone mods require manifest schema 3");
+  const { platforms } = manifest;
+  const ids = only === undefined ? Object.keys(platforms) : [only];
+  return ids.map((platform) => {
+    if (!Object.hasOwn(platforms, platform)) throw new Error(`${manifest.id} does not list platform ${platform}`);
+    if (!KNOWN_PLATFORMS.includes(platform)) throw new Error(`${manifest.id} lists platform ${platform}, which this tinkerglass cannot build for; known: ${KNOWN_PLATFORMS.join(", ")}`);
+    return { platform, manifest: { ...manifest, platforms: { [platform]: platforms[platform] } } };
+  });
+}
+
+/** A release's mod archives: `tinkerglass-mod.zip`, or `tinkerglass-mod-<variant>.zip` for several variants. */
+export const isModArchiveName = (name: string) => name === MOD_RELEASE_ASSET || /^tinkerglass-mod-.+\.zip$/.test(name);
+
+/** A release tag the marketplace accepts: a stable SemVer version such as `v1.2.3` or `1.2.3`, at most 64 characters. */
+export function isStableTag(tag: string): boolean {
+  const version = tag.replace(/^v/, "");
+  return tag.length <= 64 && /^v?\d/.test(tag) && !!valid(version) && !prerelease(version);
+}
 
 export interface PanelFile {
   path: string;
@@ -217,7 +243,12 @@ export function sdkCompatible(release: string, app: string = device.sdk): boolea
   return valid(release) === release && valid(app) === app && major(release) === major(app) && lte(release, app);
 }
 
-export class IncompatibleModSdkError extends Error {}
+/** A release this host cannot load: built with an incompatible SDK, or a release.json or manifest that this host's
+ *  schemas reject (an older or newer format). */
+export class IncompatibleModError extends Error {}
+
+const incompatible = (error: unknown) =>
+  new IncompatibleModError(error instanceof Error ? error.message : String(error), { cause: error });
 
 /** Unpack untrusted release data with bounded sizes before validating every listed file. */
 export async function readModRelease(zip: Uint8Array, tag?: string): Promise<ModRelease> {
@@ -226,11 +257,14 @@ export async function readModRelease(zip: Uint8Array, tag?: string): Promise<Mod
   const { raw, names } = unzipBounded(zip, maxBytes);
   if (!raw["release.json"]) throw new Error("release.json missing");
   const value: unknown = JSON.parse(strFromU8(raw["release.json"]));
-  validateReleaseSchema(value);
+  try { validateReleaseSchema(value); }
+  catch (error) { throw incompatible(error); }
   if (!sdkCompatible(value.sdk))
-    throw new IncompatibleModSdkError(`release.json: SDK ${value.sdk} is not compatible with ${device.sdk} (same major, not newer)`);
-  const manifest = validateManifest(value.manifest, "release manifest");
-  if (manifest.schema !== 3) throw new Error("standalone mod requires a schema 3 manifest");
+    throw new IncompatibleModError(`release.json: SDK ${value.sdk} is not compatible with ${device.sdk} (same major, not newer)`);
+  let manifest: Manifest;
+  try { manifest = validateManifest(value.manifest, "release manifest"); }
+  catch (error) { throw incompatible(error); }
+  if (manifest.schema !== 3) throw new IncompatibleModError("standalone mod requires a schema 3 manifest");
   if (tag !== undefined && tag !== manifest.version && tag !== `v${manifest.version}`)
     throw new Error(`release tag ${tag} does not match mod version ${manifest.version}`);
   if (!!manifest.web?.panel !== (value.panel !== undefined))

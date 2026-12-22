@@ -25,6 +25,10 @@
 #endif
 
 int plat_service(const char *name, int start) {
+#ifdef TG_FLAT
+    /* what DJI's own rc starts and stops the stock UI by; ctl.* needs permissive */
+    if (!strcmp(name, TG_INIT_UI_SERVICE)) return plat_prop_set(TG_INIT_TRIGGER_PROPERTY, start ? "1" : "0");
+#endif
     return plat_prop_set(start ? "ctl.start" : "ctl.stop", name);
 }
 
@@ -187,6 +191,9 @@ int plat_prop_set(const char *name, const char *value) {
     char p[TGC_PATH_MAX], dir[TGC_PATH_MAX];
     tgc_path(dir, sizeof dir, "/props");
     tgc_mkdirs(dir, 0755);
+#ifdef TG_FLAT
+    if (!strcmp(name, TG_INIT_TRIGGER_PROPERTY)) return plat_prop_set(strcmp(value, "1") ? "ctl.stop" : "ctl.start", TG_INIT_UI_SERVICE);
+#endif
     /* simulated init: ctl.start/ctl.stop flip init.svc.<name> */
     if (!strcmp(name, "ctl.start") || !strcmp(name, "ctl.stop")) {
         char svc[160];

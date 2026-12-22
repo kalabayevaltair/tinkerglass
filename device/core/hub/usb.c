@@ -17,7 +17,6 @@
  *
  * Conflict checks before granting a lease:
  *   - exclusive topic: a second subscriber is refused synchronously with TG_HUB_E_BUSY
- *   - run/video.lock held (pcdisplay / screencast): refused with TG_HUB_E_BUSY
  *   - android0/state == CONFIGURED (PC USB host attached): refused with TG_HUB_E_BUSY
  *   - restore in progress: refused with TG_HUB_E_BUSY until peripheral settles
  */
@@ -66,13 +65,12 @@ enum usb_sm {
     USB_ST_ACTIVE,            /* lease active (forced or hardware DRP host) */
     USB_ST_RESTORE_IDLE,      /* wrote 0 (idle), waiting IDLE_SETTLE_MS before writing 1 (peripheral) */
     USB_ST_RESTORE_WAIT,      /* wrote 1 (peripheral), waiting for peripheral + bound UDC */
-    USB_ST_RESTORE_RETRY,     /* restore failed/timed out; holding marker & video.lock until retry succeeds */
+    USB_ST_RESTORE_RETRY,     /* restore failed/timed out; holding marker until retry succeeds */
 };
 
 static enum usb_sm g_st = USB_ST_IDLE;
 static int g_forced;                  /* 1 = hub switched otg_state and owes peripheral restore */
 static int g_udc_bind_tried;          /* 1 = direct UDC bind already attempted in current restore cycle */
-static int g_video_lock_fd = -1;      /* flock(LOCK_EX) on run/video.lock held for lease + restore */
 static int64_t g_step_at;             /* monotonic ms for next idle->target write or retry */
 static int64_t g_switch_deadline;     /* monotonic ms deadline for role/UDC transition */
 static int64_t g_lease_deadline;      /* monotonic ms watchdog deadline for keepalive */
@@ -83,39 +81,12 @@ static int g_have_last_sample;
 
 static void marker_path(char *p, size_t n) { tgc_join(p, n, TG_PATH_RUN, TG_FILE_HUB_USB_HOST); }
 
-/* Acquire and hold run/video.lock (LOCK_EX | LOCK_NB) for the entire lease + restore lifecycle so
- * pcdisplay/screencast (device/lib/usbvideo) cannot race with role switching. 0 ok, -1 err (EBUSY
- * if held by another process). */
-static int video_lock_acquire(void) {
-    if (g_video_lock_fd >= 0) return 0;
-    char p[TGC_PATH_MAX];
-    tgc_join(p, sizeof p, TG_PATH_RUN, TG_FILE_VIDEO_LOCK);
-    int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (fd < 0) return -1;
-    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
-        int e = (errno == EWOULDBLOCK || errno == EAGAIN) ? EBUSY : errno;
-        close(fd);
-        errno = e;
-        return -1;
-    }
-    (void)!ftruncate(fd, 0);
-    g_video_lock_fd = fd;
-    return 0;
-}
-
-static void video_lock_release(void) {
-    if (g_video_lock_fd < 0) return;
-    close(g_video_lock_fd);
-    g_video_lock_fd = -1;
-}
-
 static void finish_to_idle(void) {
     g_forced = 0;
     g_udc_bind_tried = 0;
     g_restore_backoff_ms = RESTORE_RETRY_MIN_MS();
     g_have_last_sample = 0;
     g_st = USB_ST_IDLE;
-    video_lock_release();
 }
 
 static int write_marker(const char *who, pid_t pid) {
@@ -319,7 +290,6 @@ static void usb_init(void) {
     marker_path(p, sizeof p);
     if (!tgc_exists(p)) return;
     g_forced = 1;
-    (void)video_lock_acquire();   /* best effort: keep pcdisplay/screencast out during recovery */
     tgc_log('W', "hub.usb", "an earlier hub may have left USB in host mode: restoring peripheral");
     begin_restore(tgc_mono_ms(), "stale usb_host marker at hub start");
 }
@@ -329,23 +299,13 @@ static int usb_start(const char *who, pid_t pid) {
         tgc_log('W', "hub.usb", "refused %s (pid %d): USB transition/restore in progress", who, (int)pid);
         return TG_HUB_E_BUSY;
     }
-    if (video_lock_acquire() < 0) {
-        if (errno == EBUSY) {
-            tgc_log('W', "hub.usb", "refused %s (pid %d): USB video interface is busy (video.lock held)", who, (int)pid);
-            return TG_HUB_E_BUSY;
-        }
-        tgc_log('E', "hub.usb", "refused %s (pid %d): cannot lock video.lock: %s", who, (int)pid, strerror(errno));
-        return TG_HUB_E_FAILED;
-    }
     usb_hw_state hw;
     if (usb_hw_probe(&hw) < 0) {
         tgc_log('E', "hub.usb", "refused %s (pid %d): cannot probe OTG sysfs: %s", who, (int)pid, strerror(errno));
-        video_lock_release();
         return TG_HUB_E_UNAVAILABLE;
     }
     if (hw.pc_configured) {
         tgc_log('W', "hub.usb", "refused %s (pid %d): PC USB host is connected (android0=CONFIGURED)", who, (int)pid);
-        video_lock_release();
         return TG_HUB_E_BUSY;
     }
 
@@ -366,7 +326,6 @@ static int usb_start(const char *who, pid_t pid) {
     /* Software-forced host mode: persist crash-recovery marker BEFORE touching OTG,
      * then transition (peripheral ->) idle -> host. Fail closed if the marker cannot be persisted. */
     if (write_marker(who, pid) < 0) {
-        video_lock_release();
         return TG_HUB_E_FAILED;
     }
     g_forced = 1;
@@ -512,7 +471,7 @@ static void usb_shutdown(void) {
     marker_path(p, sizeof p);
     if (g_forced || g_st == USB_ST_RESTORE_IDLE || g_st == USB_ST_RESTORE_WAIT ||
         g_st == USB_ST_RESTORE_RETRY || tgc_exists(p)) {
-        if (restore_sync("hub shutdown") < 0) video_lock_release();
+        (void)restore_sync("hub shutdown");
     } else {
         finish_to_idle();
     }

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { modSource } from "../src/mod/source.ts";
+import { VOUCH_PREDICATE } from "../src/sigstore-sign.ts";
 import { assessBundle, assessTrust, githubMaintainers, isTrusted, matchesTrust, NO_TRUST, TRUST_POLICY, trustReason, trustSummary } from "../src/mod/trust.ts";
 
 const set = JSON.parse(readFileSync(new URL("./fixtures/attestation-set.json", import.meta.url), "utf8"));
@@ -78,4 +79,27 @@ test("a person's sign-in attestation counts for a maintainer's email at any supp
   const unverified = await assessBundle({}, doom, "v0.8.1", set.sha256, TRUST_POLICY,
     async () => ({ verified: false, error: "bad signature", identity: { issuer: "https://github.com/login/oauth", subject: "post@steffenvogel.de" } }));
   assert.deepEqual(unverified.roles, []);
+});
+
+test("the mod review repository's vouch statements count, nothing else from it", async () => {
+  const statement = (predicateType: string) => ({ dsseEnvelope: { payload: Buffer.from(JSON.stringify({ predicateType })).toString("base64") } });
+  const actions = (repository: string, workflow: string, ref: string): typeof import("../src/sigstore.ts").verifyAttestation => async () => ({
+    verified: true,
+    identity: {
+      issuer: "https://token.actions.githubusercontent.com", repository: `https://github.com/${repository}`, ref,
+      signer: `https://github.com/${repository}/.github/workflows/${workflow}@${ref}`,
+    },
+  });
+  const roles = async (predicate: string, repository: string, ref: string, workflow = "mod-attest.yml") =>
+    (await assessBundle(statement(predicate), doom, "v0.8.1", set.sha256, TRUST_POLICY, actions(repository, workflow, ref))).roles;
+  const repository = "tinkerglass-org/tinkerglass-mods";
+  assert.ok(TRUST_POLICY.maintainers.includes(repository));
+  assert.deepEqual(githubMaintainers(TRUST_POLICY).filter((name) => name.includes("/")), [], "a repository is no account to ask GitHub about");
+  assert.deepEqual(await roles(VOUCH_PREDICATE, repository, "refs/heads/main"), ["maintainer"]);
+  assert.deepEqual(await roles(VOUCH_PREDICATE, "TinkerGlass-Org/TinkerGlass-Mods", "refs/heads/main"), ["maintainer"], "case does not matter");
+  assert.deepEqual(await roles("https://slsa.dev/provenance/v1", repository, "refs/heads/main"), [], "its own provenance is no vouch");
+  assert.deepEqual(await roles(VOUCH_PREDICATE, repository, "refs/heads/main", "mod-review.yml"), [], "another workflow of the repository");
+  assert.deepEqual(await roles(VOUCH_PREDICATE, repository, "refs/heads/evil"), [], "a branch cannot sign");
+  assert.deepEqual(await roles(VOUCH_PREDICATE, repository, "refs/tags/v1"), []);
+  assert.deepEqual(await roles(VOUCH_PREDICATE, "tinkerglass-org/other", "refs/heads/main"), [], "another repository of the organization");
 });

@@ -31,7 +31,7 @@
       <Icon name="unlink" />
       <strong>Disconnected</strong>
       <span>This page let go of the USB connection, nothing else. Nothing on the goggles changed: the mods, start at
-        power-on and every setting are as they were. Other programs (adb, ./tg, eyepiece-pc) can use the connection now.
+        power-on and every setting are as they were. Other programs (adb, tg, eyepiece-pc) can use the connection now.
         Connect again any time.</span>
     </div>
   {/if}

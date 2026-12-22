@@ -1,29 +1,79 @@
 {
-  "$comment": "Firmware support matrix. The values at the top are used on every firmware, known or not. Keys under firmware are the formal versions the goggles report in the DUML handshake; an entry holds only what was verified on that version on a live device, never from a dump. untested: reported working elsewhere (ADB root only), build unknown. A firmware without an entry gets no boot start.",
-  "latest": "01.00.1600",
-  "$comment_selinux": "Physical addresses of the kernel's selinux_state, all tried on any firmware: the enforce byte (address + selinux_enforce_offset) is written only where the 32-bit word is one of selinux_signature (initialized, enforcing or permissive), so a wrong address writes nothing and one found on a new kernel is simply added.",
-  "selinux_state": ["0x17b6648", "0x17e6888"],
+  "$comment": "Firmware support matrix, per platform (DJI internal id, matching mod.json platforms). Shared SELinux struct layout sits at the top; each platform holds its own SELinux addresses, DUML ADB command and verified formal firmware versions (reported in the DUML handshake). An entry under firmware holds only what was verified on that version on a live device, never from a dump. untested: reported working elsewhere (ADB root only), build unknown. A firmware without an entry gets no boot start.",
+  "$comment_selinux": "Layout of the kernel's selinux_state struct shared across kernels; each platform lists its physical addresses, and the enforce byte (address + selinux_enforce_offset) is written only where the 32-bit word is one of selinux_signature (initialized, enforcing or permissive), so a wrong address writes nothing.",
   "selinux_enforce_offset": 1,
   "selinux_signature": ["0x01000100", "0x01000000"],
-  "$comment_adb": "adb_cmd_id: the DUML command that enables ADB; scan_cmd_ids: what the host tries next when it does not (Developer mode).",
-  "adb_cmd_id": 100,
-  "scan_cmd_ids": [100, 101, 102, 99, 103, 96, 97, 98, 104, 105, 106, 107, 108, 109, 110, 111],
-  "firmware": {
-    "01.00.1600": {
-      "status": "supported",
-      "build": "10.00.67.17",
-      "boot_start": true,
-      "boot_start_note": "init never reads an rc from writable storage, but upgrade_test's saved-command hook runs a fixed line from /cache/upgrade_test on every normal boot; that line sets ctl.loadrc, which makes init parse /vendor/tinkerglass/boot.rc in RAM. Boot start stays off until `tg boot on`."
+  "platforms": {
+    "zv902": {
+      "name": "DJI Goggles 3",
+      "latest": "01.00.1600",
+      "selinux_state": ["0x17b6648", "0x17e6888"],
+      "$comment_adb": "adb_cmd_id: the DUML command that enables ADB; scan_cmd_ids: what the host tries next when it does not (Developer mode).",
+      "adb_cmd_id": 100,
+      "scan_cmd_ids": [100, 101, 102, 99, 103, 96, 97, 98, 104, 105, 106, 107, 108, 109, 110, 111],
+      "firmware": {
+        "01.00.1600": {
+          "status": "supported",
+          "build": "10.00.67.17",
+          "boot_start": true,
+          "boot_start_note": "init never reads an rc from writable storage, but upgrade_test's saved-command hook runs a fixed line from /cache/upgrade_test on every normal boot; that line sets ctl.loadrc, which makes init parse /vendor/tinkerglass/boot.rc in RAM. Boot start stays off until `tg boot on`."
+        },
+        "01.00.1500": {
+          "status": "untested",
+          "boot_start": false,
+          "boot_start_note": "the boot hook is verified on 01.00.1600 only"
+        },
+        "01.00.0900": {
+          "status": "untested",
+          "boot_start": false,
+          "boot_start_note": "the boot hook is verified on 01.00.1600 only"
+        }
+      }
     },
-    "01.00.1500": {
-      "status": "untested",
-      "boot_start": false,
-      "boot_start_note": "the boot hook is verified on 01.00.1600 only"
-    },
-    "01.00.0900": {
-      "status": "untested",
-      "boot_start": false,
-      "boot_start_note": "the boot hook is verified on 01.00.1600 only"
+    "zv300": {
+      "name": "DJI Goggles N3",
+      "latest": "01.00.0900",
+      "install": "vendor_flat",
+      "$comment_install": "N3 stays enforcing: no versioned /vendor/tinkerglass tree can be created. install vendor_flat = preload libraries, programs and boot files as flat files in /vendor (via the two-domain push), other files under /data/tinkerglass/current. tgd is built for this layout (device/runtime/tgd/flat.c). Boot start uses the same /cache/upgrade_test saved command as the Goggles 3 to load /vendor/tg_boot.rc; its service preloads /vendor/tg_bootstrap.so into /system/bin/dji_glasses, which becomes `/vendor/tg_tgd boot`. No stock library is patched. See docs/architecture.md, 'Two layouts, two backends'.",
+      "install_flat": {
+        "vendor_prefix": "/vendor/tg_",
+        "loader": "/vendor/tg_loader.so",
+        "boot_so": "/vendor/tg_bootstrap.so",
+        "boot_rc": "/vendor/tg_boot.rc",
+        "stage_dir": "/data/dji",
+        "data_current": "/data/tinkerglass/current"
+      },
+      "$comment_limits": "Limits that differ from device.json here. stock_ui_wait_s: the boot trigger can run before init has started the stock UI (measured on 01.00.0900).",
+      "limits": { "ui_settle_s": 3, "stock_ui_wait_s": 60 },
+      "$comment_selinux": "No physical selinux_state address is known for zv300 yet, so SELinux stays enforcing and requirePermissive refuses installs and starts.",
+      "selinux_state": [],
+      "$comment_adb": "DUML 0x07/0x64 does not enable ADB on zv300; null refuses rather than sending Goggles 3 commands. ADB is enabled through the dji_blackbox command below instead.",
+      "adb_cmd_id": null,
+      "scan_cmd_ids": [],
+      "$comment_blackbox": "Goggles N3 (zv300, fw 01.00.0900): no WMS ADB command; dji_blackbox (0x5d) 19/31 runs \"busybox df | grep <string>\" via system() as uid 0 in dji_services. Only sender 0x0a is answered (0x2a times out). Reply payload: 0x00 ok, 0xe8 grep miss (shell ran), 0xd7 busy, 0xe0 no handler.",
+      "blackbox": {
+        "sender": 10,
+        "target": 93,
+        "cmd_set": 25,
+        "cmd_id": 49,
+        "cmd_type": 64,
+        "seq": 57344,
+        "payload_prefix": [1, 2, 0],
+        "command_prefix": "foo;",
+        "max_client_bytes": 254,
+        "adb_command": "sh /data/dji/tg-adb.sh",
+        "allowed_commands": ["sh /data/dji/tg-adb.sh"]
+      },
+      "firmware": {
+        "01.00.0900": {
+          "status": "supported",
+          "$comment_build": "build from analog-n3 (mods/manifest.toml, findings/root-and-security/selinux-and-injection.md); confirmed on a live unit.",
+          "build": "10.00.59.41",
+          "incremental": "29024",
+          "boot_start": true,
+          "boot_start_note": "the stock upgrade_test saved-command hook in /cache/upgrade_test sets ctl.loadrc /vendor/tg_boot.rc and dji.tinkerglass.boot=1; init starts /system/bin/dji_glasses with /vendor/tg_bootstrap.so preloaded in dji_services, which becomes `/vendor/tg_tgd boot`. It starts the mods only while start at power-on is on, which it is not after an install."
+        }
+      }
     }
   }
 }

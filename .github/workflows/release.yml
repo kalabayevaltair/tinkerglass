@@ -1,4 +1,7 @@
-# Tag v* → GitHub release: one zip with the device bundle and the web app to run locally (host/release).
+# Tag v* → GitHub release: one zip with the device bundle and the web app to run locally (host/release),
+# and the npm package `tinkerglass` (the compiled CLI with that bundle and site inside: `npm i -g tinkerglass`).
+# Publishing to npm is trusted publishing (OIDC, no token): the package's trusted publisher on npmjs.com
+# names this repository and this workflow file (release.yml).
 name: Release
 run-name: Release · ${{ github.ref_name }}
 on:
@@ -20,25 +23,37 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+          registry-url: https://registry.npmjs.org
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - name: Version matches the tag
         run: test "v$(node -p 'require("./package.json").version')" = "${GITHUB_REF_NAME}"
-      - run: ./tg dev build --core-only --no-cache
+      - run: pnpm tg dev build --core-only --no-cache && pnpm tg dev build --core-only --no-cache --platform=zv300
       # the zip's name and its bundle.json (what the app and the goggles read) carry the tag's version
       - name: Bundle version matches the tag
         run: |
           want="${GITHUB_REF_NAME#v}"
-          zip="$(ls out/tinkerglass-*.zip)"
-          got="$(unzip -p "$zip" bundle.json | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).version')"
-          if [ "$zip" != "out/tinkerglass-$want.zip" ] || [ "$got" != "$want" ]; then
-            echo "::error::bundle $zip has version $got, the tag wants $want"; exit 1
-          fi
-      # the site embeds the plain device bundle; the release zip then adds the site, a local server and a README to it
-      - run: ./tg web --build --bundle="$(ls out/tinkerglass-*.zip)" && node host/release/pack-release.mjs out/tinkerglass-*.zip
+          for zip in "out/tinkerglass-$want.zip" "out/tinkerglass-$want-zv300.zip"; do
+            got="$(unzip -p "$zip" bundle.json | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).version')"
+            if [ "$got" != "$want" ]; then echo "::error::bundle $zip has version $got, the tag wants $want"; exit 1; fi
+          done
+      # the site embeds the plain device bundles; the Goggles 3's release zip then adds the site, a local server and a README to it
+      - run: pnpm tg web --build --bundle="$(ls out/tinkerglass-*.zip | paste -sd, -)" && node host/release/pack-release.mjs "out/tinkerglass-${GITHUB_REF_NAME#v}.zip"
         env:
           VITE_TG_MOD_PROXY: ${{ vars.MOD_PROXY_URL }}
+      # the package carries that site, whose bundle (and so the package) is the tag's version
+      - name: Build the npm package
+        run: |
+          node host/release/pack-npm.mjs
+          want="${GITHUB_REF_NAME#v}"
+          got="$(node -p 'require("./out/npm/package.json").version')"
+          test "$got" = "$want" || { echo "::error::npm package is $got, the tag wants $want"; exit 1; }
+      - name: The package installs and runs away from the checkout
+        run: |
+          npm pack ./out/npm --pack-destination "$RUNNER_TEMP"
+          npm install --global --prefix "$RUNNER_TEMP/prefix" "$RUNNER_TEMP"/tinkerglass-*.tgz
+          "$RUNNER_TEMP/prefix/bin/tg" doctor
       # Build provenance: links each release file to this commit and workflow run; anyone can check
       # a download with `gh attestation verify <file> -R <owner>/<repo>`. No signing keys to keep.
       # Private repositories need Enterprise Cloud; attestation failure blocks publication.
@@ -51,3 +66,9 @@ jobs:
           files: |
             out/tinkerglass-*.zip
           generate_release_notes: true
+      # trusted publishing needs npm 11.5.1 or newer; a prerelease version needs a tag other than latest
+      - name: Publish to npm
+        run: |
+          npm install --global npm@^11.5.1
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then tag=next; else tag=latest; fi
+          npm publish ./out/npm --provenance --access public --tag "$tag"

@@ -24,6 +24,11 @@
   --warn-soft: #fbf1de;
   --bad: #b8360f;
   --bad-soft: #fde9e2;
+  --update: #f28c28;
+  --update-hover: #f59b45;
+  --update-ink: #1f1100;
+  --star: #b85d00;
+  --live-dot: #3ee08a;
   --shadow: 0 1px 2px rgb(6 50 52 / 0.06), 0 6px 20px rgb(6 50 52 / 0.07);
   --shadow-lg: 0 2px 6px rgb(6 50 52 / 0.08), 0 20px 50px rgb(6 50 52 / 0.16);
   --glow: 0 6px 22px rgb(10 114 102 / 0.32);
@@ -37,7 +42,7 @@
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     /* the goggles' own palette (tinkerglass/device/lib/ui/draw.c): deep teal-black, teal accent */
     --bg: #0c1416;
     --surface: #131e21;
@@ -58,6 +63,11 @@
     --warn-soft: #33270f;
     --bad: #ff9470;
     --bad-soft: #3a1f1c;
+    --update: #f28c28;
+    --update-hover: #f59b45;
+    --update-ink: #1f1100;
+    --star: #f2a23a;
+    --live-dot: #3ee08a;
     --shadow: 0 1px 2px rgb(0 0 0 / 0.5), 0 6px 20px rgb(0 0 0 / 0.35);
     --shadow-lg: 0 2px 6px rgb(0 0 0 / 0.5), 0 20px 50px rgb(0 0 0 / 0.55);
     --glow: 0 6px 24px rgb(95 212 196 / 0.30);
@@ -66,6 +76,39 @@
     --grid: rgb(95 212 196 / 0.09);
     color-scheme: dark;
   }
+}
+:root[data-theme="dark"] {
+  --bg: #0c1416;
+  --surface: #131e21;
+  --surface-2: #1a2a2d;
+  --ink: #e2ecec;
+  --muted: #91a6a8;
+  --line: #223539;
+  --line-strong: #35494d;
+  --accent: #5fd4c4;
+  --accent-2: #5ab4f0;
+  --accent-ink: #062320;
+  --accent-soft: #17353a;
+  --accent-hover: #8fe6da;
+  --grad: linear-gradient(120deg, var(--accent) 0%, var(--accent-2) 100%);
+  --ok: #86e08f;
+  --ok-soft: #14301f;
+  --warn: #f2b74f;
+  --warn-soft: #33270f;
+  --bad: #ff9470;
+  --bad-soft: #3a1f1c;
+  --update: #f28c28;
+  --update-hover: #f59b45;
+  --update-ink: #1f1100;
+  --star: #f2a23a;
+  --live-dot: #3ee08a;
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.5), 0 6px 20px rgb(0 0 0 / 0.35);
+  --shadow-lg: 0 2px 6px rgb(0 0 0 / 0.5), 0 20px 50px rgb(0 0 0 / 0.55);
+  --glow: 0 6px 24px rgb(95 212 196 / 0.30);
+  --hero-glow: rgb(95 212 196 / 0.20);
+  --hero-glow-2: rgb(90 180 240 / 0.14);
+  --grid: rgb(95 212 196 / 0.09);
+  color-scheme: dark;
 }
 
 * { box-sizing: border-box; }
@@ -158,7 +201,7 @@ button svg, .btn svg { flex: none; }
 
 label.check { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
 input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent); margin-top: 2px; flex: none; }
-select, input[type="text"], input[type="password"], input[type="number"] {
+select, input[type="text"], input[type="password"], input[type="number"], input[type="search"] {
   font: inherit; padding: 9px 11px; border-radius: 10px; border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink);
 }
 pre.log { background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-sm); padding: 12px 14px; overflow: auto; max-height: 420px; margin: 0; font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
@@ -182,8 +225,8 @@ input[type="file"]::file-selector-button:hover { border-color: var(--accent); co
 /* phones and touch screens: every control is at least 44 px tall (the size of a fingertip),
    inputs use 16 px text (smaller makes mobile browsers zoom in on focus) */
 @media (pointer: coarse), (max-width: 600px) {
-  button, .btn, select, input[type="text"], input[type="password"], input[type="number"] { min-height: 44px; }
-  select, input[type="text"], input[type="password"], input[type="number"] { font-size: 16px; }
+  button, .btn, select, input[type="text"], input[type="password"], input[type="number"], input[type="search"] { min-height: 44px; }
+  select, input[type="text"], input[type="password"], input[type="number"], input[type="search"] { font-size: 16px; }
   .link { padding-block: 4px; min-width: 44px; min-height: 44px; }
   details > summary { min-height: 44px; padding-block: 10px; }
   label.check { min-height: 44px; padding-block: 10px; }

@@ -7,9 +7,10 @@
  *   TG_HUB_TOPIC_IMU       head attitude from the goggles' MCU, 100 Hz, shared: the first
  *                          subscriber starts the MCU stream, the last one (or its death) stops it.
  *   TG_HUB_TOPIC_USB_HOST  exclusive lease of the external USB-C port (f9100000.usb) in host/OTG
- *                          mode: refuses a second holder or conflicts (video.lock, active PC),
- *                          observes hardware M7 DRP or switches idle → host, requires periodic
- *                          keepalive, and restores peripheral/ADB on release, crash, timeout or exit.
+ *                          mode: refuses a second holder or active/connecting/unreadable PC gadget
+ *                          (android0/state != DISCONNECTED), observes hardware M7 DRP or switches
+ *                          idle → host, requires periodic keepalive, and restores peripheral/ADB on
+ *                          release, crash, timeout or exit.
  *
  * Transport: a Unix SOCK_SEQPACKET socket at $TG_RUN_ROOT/<TG_FILE_HUB_SOCKET> (on the goggles
  * /data/tinkerglass/run/hub/hub.sock). One packet is one message: a tg_hub_hdr, then the
@@ -107,8 +108,8 @@ enum tg_hub_topic {
 #define TG_HUB_E_NOHUB (-7)        /* helper: no hub listening (no session, or not reachable) */
 #define TG_HUB_E_TIMEOUT (-8)      /* helper/event: no reply in time, or a lease watchdog expired */
 #define TG_HUB_E_IO (-9)           /* helper: socket error or connection closed (errno is kept) */
-#define TG_HUB_E_BUSY (-10)        /* exclusive topic or hardware in use (another lease, video.lock,
-                                      or active PC USB host) */
+#define TG_HUB_E_BUSY (-10)        /* exclusive topic or hardware in use (another lease, or
+                                      active/connecting/unreadable PC USB host) */
 
 typedef struct tg_hub_hdr {
     uint32_t magic;                         /* TG_HUB_MAGIC */

@@ -1,7 +1,7 @@
 /*
  * template — the smallest useful tinkerglass mod. Copy this folder to
- * mods/<your_id>/, rename the id in mod.json and TG_MOD, then `./tg dev build`
- * and `./tg dev push <your_id>` to try it on the goggles (RAM only, gone after a
+ * mods/<your_id>/, rename the id in mod.json and TG_MOD, then `tg dev build`
+ * and `tg dev push <your_id>` to try it on the goggles (RAM only, gone after a
  * reboot).
  *
  * It shows the things most mods need:

@@ -123,7 +123,8 @@ test("a status counts while its writer lives: pid and start time, not a zombie o
   assert.equal(alive("pid=77", "absent"), "alive=0", "gone");
 });
 
-test("tg_status_self pins the writer: alive as written, not with another start time", () => {
+// tg_status_self and the liveness check read /proc, which only Linux has
+test("tg_status_self pins the writer: alive as written, not with another start time", { skip: process.platform !== "linux" && "needs Linux /proc" }, () => {
   const [, len, pid, alive, later] = run(["self"]).at(-1)!.match(/^self=(\d):(\d+):(\d):(\d)$/)!;
   assert.equal(len, "1", "returns the length like snprintf");
   assert.ok(+pid > 1);

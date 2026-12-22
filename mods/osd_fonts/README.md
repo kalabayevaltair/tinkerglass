@@ -110,8 +110,8 @@ pack (what the app's converter does not produce; it makes a text layer).
 to see what a pack will look like.
 
 ```sh
-./tg dev build --only=osd_fonts
-./tg dev push osd_fonts                    # reload the UI (no reboot)
+tg dev build --only=osd_fonts
+tg dev push osd_fonts                    # reload the UI (no reboot)
 ```
 
 Verified on the goggles with an aircraft sending a Betaflight OSD: the text and symbol layers
@@ -193,7 +193,7 @@ python3 mods/osd_fonts/gen_ofa.py --ttf device/lib/ui/font/AtkinsonHyperlegible-
 ```
 
 ```sh
-./tg config osd_fonts goggles_font=inav|atkinson|dji     # reloads the UI
+tg config osd_fonts goggles_font=inav|atkinson|dji     # reloads the UI
 ```
 
 Validated on the goggles (fw 01.00.1600) with the bundled atlases, before this part and the

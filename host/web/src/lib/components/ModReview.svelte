@@ -109,7 +109,7 @@
           </div>
           <p class="small muted">
             Installing persistently first ends the running temporary install: the stock UI returns,
-            then this plan is installed. If the install fails, the goggles keep what was on them
+            then this plan is applied. If the install fails, the goggles keep what was on them
             before the temporary install.
           </p>
         </li>

@@ -3,6 +3,7 @@
 // (host/cli). Everything above this file is transport-independent.
 
 import type { FirmwareInfo } from "./contract.ts";
+import type { Pipe } from "./link.ts";
 
 export interface ShellResult {
   out: string;
@@ -14,12 +15,17 @@ export interface Device {
   readonly label: string;
   /** Run a command in the root shell. Never throws for a non-zero exit. */
   sh(cmd: string): Promise<ShellResult>;
-  push(path: string, data: Uint8Array, mode?: number): Promise<void>;
+  /** Write the file's bytes; the transport sets no mode (`pushFile` does). */
+  push(path: string, data: Uint8Array): Promise<void>;
   pull(path: string, max?: number): Promise<Uint8Array>;
-  /** Recorded by selinux.ts `connected`; `permissive` absent (never connected) counts as true,
-   *  false without `firmware` means not known (a reconnect that did not finish). */
+  /** The host's control protocol server (adblink.ts): run `cmd` in the root shell and keep that
+   *  shell open (its stdin ending ends the server), wait until a line of its stdout is `ready`
+   *  (at most `timeoutMs`), then connect to the abstract Unix socket `socket` on the goggles. The
+   *  pipe fails once the socket or the shell ends; closing it ends both. */
+  connectServer?(cmd: string, ready: string, socket: string, timeoutMs: number): Promise<Pipe>;
+  /** Recorded by selinux.ts `connected` (which refuses goggles that stay enforcing); unset while
+   *  a reconnect has not finished. */
   firmware?: FirmwareInfo;
-  permissive?: boolean;
   /** Re-open after the goggles re-enumerated (stopping the UI can do that). */
   reconnect?(): Promise<void>;
 }
@@ -45,6 +51,13 @@ export async function shOk(dev: Device, cmd: string): Promise<string> {
 }
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Write a file and give it `mode`. This firmware's adbd applies fs_config() to /data paths, which
+ *  forces 0644 and ignores the ADB sync SEND mode, so the shell chmods after the write. */
+export async function pushFile(dev: Device, path: string, data: Uint8Array, mode = 0o644): Promise<void> {
+  await dev.push(path, data);
+  await shOk(dev, `chmod ${mode.toString(8)} ${shq(path)}`);
+}
 
 /** Retry an operation across USB drops, reconnecting in between. */
 export async function retrying<T>(dev: Device, fn: () => Promise<T>, tries = 6, log?: (s: string) => void): Promise<T> {

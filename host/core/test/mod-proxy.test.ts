@@ -5,7 +5,7 @@ import { modReleaseUrl, modSource } from "../src/mod/source.ts";
 import { sha256Hex } from "../src/bundle.ts";
 import { device } from "../src/contract.ts";
 import { validateManifest } from "../src/mod/manifest.ts";
-import { writeModRelease, type ModReleaseMeta } from "../src/mod/release.ts";
+import { IncompatibleModError, writeModRelease, type ModReleaseMeta } from "../src/mod/release.ts";
 
 test("proxy catalog flattens repository releases and variants, with cache-only statistics", async () => {
   const original = globalThis.fetch;
@@ -100,11 +100,15 @@ test("proxy catalog flattens repository releases and variants, with cache-only s
     await assert.rejects(listKnownMods("https://proxy.example"), /invalid mod proxy source/);
     mockListing({ repos: [{ ...item, releases: [{ ...item.releases[0], tag: "v1/escape" }] }] });
     await assert.rejects(listKnownMods("https://proxy.example"), /invalid mod proxy release listing/);
-    mockListing(listing({ ...manifest, authors: "Ada" }));
-    await assert.rejects(listKnownMods("https://proxy.example"), /authors must be array/);
-    for (const platforms of [undefined, {}, { zv902: 1 }]) {
-      mockListing(listing({ ...manifest, platforms }));
-      await assert.rejects(listKnownMods("https://proxy.example"), /platforms/);
+    // a manifest this host's schema rejects (e.g. a build library it no longer knows) is skipped, not fatal:
+    // the mod's previous release is its latest here
+    const unknownUse = { ...manifest, build: { bins: { bridge: { src: ["bridge.c"], use: ["usbvideo"] } } } };
+    for (const rejected of [{ ...manifest, authors: "Ada" }, unknownUse,
+      ...[undefined, {}, { zv902: 1 }].map((platforms) => ({ ...manifest, platforms }))]) {
+      mockListing(listing(rejected));
+      for (const all of [false, true])
+        assert.deepEqual((await listKnownMods("https://proxy.example", all)).map(({ id, tag }) => [id, tag]),
+          [["beta", "v1.2.0"], ["alpha", "v1.0.0"]]);
     }
     mockListing(listing({ ...manifest, authors: [{ name: "Ada", github: "https://github.com/ada" }], maturity: "beta" }));
     assert.deepEqual((await listKnownMods("https://proxy.example"))[0].manifest.authors, [{ name: "Ada", github: "https://github.com/ada" }]);
@@ -201,6 +205,8 @@ test("automatic updates select compatible non-yanked variants", async () => {
   let variants = [
     { ...compatible, sha256: "0".repeat(64), yanked: "unsafe" },
     { ...compatible, sha256: "1".repeat(64), manifest: { ...meta.manifest, platforms: { zv902: "2.0.0" } } },
+    { ...compatible, sha256: "2".repeat(64),
+      manifest: { ...meta.manifest, build: { bins: { bridge: { src: ["bridge.c"], use: ["usbvideo"] } } } } },
     compatible,
   ];
   const requests: string[] = [];
@@ -222,8 +228,12 @@ test("automatic updates select compatible non-yanked variants", async () => {
     const result = await downloadProxiedMod("https://proxy.example", source, "v1.0.0", options);
     assert.equal(result.digest, digest);
     assert.ok(requests.at(-1)?.includes(`/variants/${digest}/archive`));
-    variants = variants.slice(0, 2);
-    await assert.rejects(downloadProxiedMod("https://proxy.example", source, "v1.0.0", options), /no compatible non-yanked/);
+    variants = variants.slice(0, 3);
+    await assert.rejects(downloadProxiedMod("https://proxy.example", source, "v1.0.0", options),
+      (error) => error instanceof IncompatibleModError && /no compatible non-yanked/.test(error.message));
+    // the mods listing names only alpha: a request for beta is a changed ID, not an incompatible variant
+    await assert.rejects(downloadProxiedMod("https://proxy.example", source, "v1.0.0", { ...options, modId: "beta" }),
+      (error) => !(error instanceof IncompatibleModError) && /has no mod beta; if its mod ID changed, select it explicitly/.test(error.message));
     variants = [compatible, { ...compatible, sha256: secondDigest }];
     await assert.rejects(downloadProxiedMod("https://proxy.example", source, "v1.0.0", options),
       /select a variant explicitly/);
@@ -234,6 +244,13 @@ test("automatic updates select compatible non-yanked variants", async () => {
       { ...options, installed: { tag: "v0.9.0", sha256: digest } }), /select a variant explicitly/);
     await assert.rejects(downloadProxiedMod("https://proxy.example", source, "v1.0.0",
       { ...options, compatibility: { ...options.compatibility, firmware: null } }), /select a variant explicitly/);
+    // one archive for each goggles model: the connected goggles' is taken, with the firmware unknown or no mod named too
+    variants = [{ ...compatible, sha256: "2".repeat(64), manifest: { ...meta.manifest, platforms: { zv300: "1.0.900" } } }, compatible];
+    for (const firmware of ["01.00.1600", null])
+      for (const modId of ["alpha", undefined])
+        assert.equal((await downloadProxiedMod("https://proxy.example", source, "v1.0.0",
+          { ...options, modId, compatibility: { ...options.compatibility, firmware } })).digest, digest);
+    await assert.rejects(downloadProxiedMod("https://proxy.example", source, "v1.0.0", { allowUntrusted: true }), /multiple mod variants/);
     variants = [{ ...compatible, sha256: newerDigest }, compatible];
     assert.equal((await downloadProxiedMod("https://proxy.example", source, "v1.0.0", options)).digest, digest);
     await assert.rejects(downloadProxiedMod("https://proxy.example", source, "v1.0.0",

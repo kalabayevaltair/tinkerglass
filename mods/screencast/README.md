@@ -30,8 +30,9 @@ tg screencast --stdout | ffmpeg -f h264 -i - -c copy lv.mp4
 Or the Screen Cast panel in the web app (format "H.264 liveview", the default; "Drone camera"
 is shown with a canvas conversion of the NV12 frames). The liveview decodes with WebCodecs, so
 it needs a browser that has them, e.g. Chrome or Edge, and says so when it does not. Both start
-the bridge through the control link (control 0), so the goggles must be in the tinkerglass USB
-mode with the mods running; ADB is not needed. On the goggles, More → tinkerglass → Mods → Screen Cast
+the bridge through the control link and read its link stream, so the mods must be running (over
+a USB link interface in the tinkerglass USB mode, or over ADB; `tg screencast` takes the second
+interface when it is free, leaving the first to the web app). On the goggles, More → tinkerglass → Mods → Screen Cast
 opens its page; OK on its **Screen Cast** switch starts the bridge too: a PC then has 30 s to connect.
 
 `--tcp` listens on 127.0.0.1 only, but every program and every user account on this computer
@@ -57,8 +58,8 @@ The PC sends its source and frame settings in HELO. The goggles store only the n
 
 Every second the bridge sends a `STAT` record (frames the source made, sent and dropped, queue
 depth, bytes, smallest and largest frame, key frames, mean delay from a frame's stamp to the end
-of its socket write, longest such write). On USB this is the pump's socket, before its buffered
-endpoint write; on TCP it is the client socket, not delivery to the PC. The PC adds frames received
+of its socket write, longest such write). On the link this is the socket to core.link, before its
+USB write; on TCP it is the client socket, not delivery to the PC. The PC adds frames received
 and shown, Mbit/s of video and of all reads, frame sizes, key-frame interval, frames its decoder
 skipped, the decoder queue, and a latency estimate (the bridge's stamp to the picture on the
 page; the offset between the two clocks comes from PING/PONG round trips, the shortest one
@@ -80,17 +81,14 @@ them rather than a fake one.
 
 ## How it works
 
-- **The bridge** connects only once a PC has said HELO and disconnects when the PC goes. It
-  takes the USB video interface through `device/lib/usbvideo` (shared with PC Display), which
-  holds `run/video.lock`: one program at a time. A newer Screen Cast bridge replaces an older
-  one: it signals the holder through a pidfd, only after checking that the pid and start time
-  written in the lock name a live process running the Screen Cast bridge binary, so a stale or
-  reused pid is never signalled. On a kernel without pidfds (before 5.3) it signals nothing and
-  exits with "close it first". A holder that has not written its name yet (or whose text in the
-  lock is still a dead holder's) gets a second to write it. While PC Display has the interface the
-  bridge exits with "the USB video interface is in use by pcdisplay (pid N, start T): close it
-  first", and the PC shows that line. A bridge that cannot write its `ready` marker gives the
-  interface back and exits at once.
+- **The bridge** connects only once a PC has said HELO and disconnects when the PC goes. Started
+  for the link, it offers a stream (`tg_stream.h`, `run/screencast/stream.sock`) and serves the
+  first PC that opens it (`StreamOpen "screencast"` on the client's connection: the web app's, or
+  the one `tg screencast` holds as a program of its own). A newer Screen Cast
+  bridge replaces an older one through `bridge.lock`: it signals the holder through a pidfd, only
+  after checking that the lock's holder is a live process running the Screen Cast bridge binary.
+  A bridge that cannot write its `ready` marker offers no stream and exits at once. PC Display
+  streams on the link too, so both can run at the same time.
 - **The liveview source** (`bridge/liveview.c`) subscribes to the media data channel of the phone
   app's liveview (`zv900_app_liveview_chn`, registration values under `liveview` in
   `contract/device.json`) through DJI's own client libraries, loaded at run time from

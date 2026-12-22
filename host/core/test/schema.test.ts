@@ -23,7 +23,7 @@ const manifest = {
 
 test("standalone validators match the schemas and contain no dynamic evaluation", () => {
   const generated = readFileSync(join(root, VALIDATORS_PATH), "utf8");
-  assert.equal(generated, generateValidators(root), "run ./tg dev schema");
+  assert.equal(generated, generateValidators(root), "run tg dev schema");
   assert.doesNotMatch(generated, /\brequire\(|\bnew Function\b/);
 });
 

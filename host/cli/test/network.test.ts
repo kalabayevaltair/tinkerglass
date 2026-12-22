@@ -1,24 +1,34 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { installedNetwork, networkChanges, networkJson, networkText } from "../src/network.ts";
-import { tgd } from "../../core/src/tgd.ts";
-import type { Device } from "../../core/src/device.ts";
 import { DEFAULTS } from "../../../mods/network/web/settings.ts";
-import "../src/commands.ts";
-import { commands } from "../src/registry.ts";
+import { main } from "../src/cli.ts";
 
-const flags = (o: Record<string, string | true>) => new Map(Object.entries(o));
+const flags = (o: Record<string, string>) => o;
 
-test("tg config network rejects the retired off mode before opening a device", async () => {
-  await assert.rejects(async () => commands.config!.run({ cmd: "config", pos: ["network", "mode=off"], flags: flags({ serial: true }), json: false }, () => {}), /mode must be hotspot or join/);
+test("tg config network refuses the retired off mode before opening a device", async () => {
+  const said: { text: string; data: unknown }[] = [];
+  const code = await main(["config", "network", "mode=off", "--serial=none"], (text, data) => { said.push({ text, data }); });
+  assert.equal(code, 1);
+  assert.equal(said.length, 1);
+  assert.match(said[0].text, /mode: "off" must be hotspot or join/);
+  const refused = (said[0].data as { refused: { key: string; value?: string }[] }).refused;
+  assert.deepEqual(refused.map((p) => [p.key, p.value]), [["mode", "off"]]);
+});
+
+test("tg config network refuses channel_5g=off with hotspot_5g=on in the refused shape, before opening a device", async () => {
+  const said: { text: string; data: unknown }[] = [];
+  const code = await main(["config", "network", "hotspot_5g=on", "channel_5g=off", "--serial=none"], (text, data) => { said.push({ text, data }); });
+  assert.equal(code, 1);
+  const refused = (said[0].data as { refused: { key: string; value?: string; reason: string }[] }).refused;
+  assert.deepEqual(refused, [{ key: "channel_5g", value: "off", reason: "conflicts with hotspot_5g=on" }]);
 });
 
 test("tg network turns flags into checked settings", () => {
-  assert.deepEqual(networkChanges(flags({ mode: "join", ssid: "home net", psk: "", channel: "11", json: true })),
+  assert.deepEqual(networkChanges(flags({ mode: "join", ssid: "home net", psk: "", channel: "11" })),
     { mode: "join", ssid: "home net", psk: "", channel: 11 });
   assert.throws(() => networkChanges(flags({ mode: "ap" })), /--mode must be hotspot or join/);
   assert.throws(() => networkChanges(flags({ psk: "short" })), /--psk must be empty .* or 8 to 63/);
-  assert.throws(() => networkChanges(flags({ psk: true })), /--psk= for an open network/);
   assert.throws(() => networkChanges(flags({ ssid: "a".repeat(33) })), /--ssid must be 1 to 32 bytes/);
   assert.throws(() => networkChanges(flags({ channel: "14" })), /--channel must be 1 to 13/);
   assert.throws(() => networkChanges(flags({ channel: "36" })), /--channel must be 1 to 13/);
@@ -29,8 +39,6 @@ test("tg network turns flags into checked settings", () => {
   assert.deepEqual(networkChanges(flags({ band: "auto" })), { band: "both" });
   assert.throws(() => networkChanges(flags({ mode: "off" })), /--mode must be hotspot or join/);
   assert.throws(() => networkChanges(flags({ country: "de" })), /--country must be a two-letter country code/);
-  assert.throws(() => networkChanges(flags({ password: "secret123" })), /unknown flag --password/);
-  assert.throws(() => networkChanges(flags({ port: "47800" })), /unknown flag --port/);
 });
 
 test("the password is shown only when asked for", () => {
@@ -56,22 +64,20 @@ test("the join band and default hotspot country show", () => {
   assert.doesNotMatch(networkText({ ...n, country: "US", band: "24" }, false), /refuses/);
 });
 
-test("tg network refuses a stray word (`--serial S`, `--psk secret`) without repeating it, and goggles without the network mod", () => {
-  assert.throws(() => networkChanges(flags({ serial: true }), ["ABC123"]), /unexpected word after the flags: they take their value with =/);
-  for (const field of ["psk", "ap_psk"]) {
-    assert.throws(() => networkChanges(flags({ [field]: true }), ["sentinel-passphrase"]), (e) => !String(e).includes("sentinel-passphrase"), field);
-    // `--psk --sentinel-passphrase`: the password parses as a flag of its own
-    assert.throws(() => networkChanges(flags({ [field]: true, "sentinel-passphrase": true })), (e) => !String(e).includes("sentinel-passphrase"), field);
+test("tg network refuses unknown and incomplete options without repeating a password, and goggles without the network mod", async () => {
+  for (const [argv, why] of [
+    [["--password=sentinel-passphrase"], /unknown option '--password'/],
+    [["--password=prefix'sentinel-passphrase"], /unknown option '--password'/],
+    [["--psk"], /option '--psk <value>' argument missing/],
+    [["sentinel-passphrase"], /too many arguments/],
+  ] as const) {
+    const said: string[] = [];
+    // the serial comes first: after --psk it would be taken as the password
+    assert.equal(await main(["network", "--serial=none", ...argv], (text) => { said.push(text); }), 1, argv.join(" "));
+    assert.match(said.join("\n"), why);
+    assert.doesNotMatch(said.join("\n"), /sentinel-passphrase/, argv.join(" "));
   }
   assert.throws(() => installedNetwork({}), /no network mod/);
   assert.equal(installedNetwork({ mode: "hotspot" }).mode, "hotspot");
 });
 
-test("a tgd config answer that is not JSON is not echoed: it can carry the passwords", async () => {
-  for (const out of ['{"ok":true,"config":{"ap_psk":"my secret pass', 'ap_psk=my secret pass\n']) {
-    const dev = { label: "test", sh: async () => ({ out, code: 0 }) } as unknown as Device;
-    const r = await tgd(dev, "config get network");
-    assert.equal(r.ok, false);
-    assert.doesNotMatch(JSON.stringify(r), /my secret pass/);
-  }
-});

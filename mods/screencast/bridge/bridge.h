@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /*
  * screencast_bridge — streams the drone's video (the liveview, or the camera picture) to a PC
- * over tinkerglass' USB video interface (the one PC Display uses the other way; one of them at
- * a time).
+ * over a link stream (tg_stream.h) or TCP.
  *
  * Wire format: records of a 4-byte big-endian length and a payload that starts with a 4-byte
  * ASCII tag; integers big-endian. A record is at most TG_LIMIT_SCREENCAST_RECORD_MAX bytes
@@ -33,9 +32,8 @@
  *           pump or the TCP client; not delivery), u32 write_max_us (longest such write); once a second
  *     DONE  reason (text)
  *
- * The interface's endpoints may still hold bytes of an earlier session in either direction.
- * The bridge skips everything before a HELO record; the PC skips everything before the INFO
- * that carries its HELO's nonce. Both records have a fixed size, so their first 8 bytes are a
+ * A connection starts empty, but a PC may send more than one HELO. The bridge skips everything
+ * before a HELO record; the PC skips everything before the INFO that carries its HELO's nonce. Both records have a fixed size, so their first 8 bytes are a
  * constant to look for. A stale HELO may be the one the bridge accepts: a later HELO with the
  * same request gets an INFO with its own nonce (the liveview resumes at an IDR frame), one with
  * another request ends the session. A record that went out in part is never followed by another.
@@ -47,7 +45,6 @@
 #include <stdint.h>
 
 #include "tg_contract.h"
-#include "tg_usbvideo.h"
 
 #define SCREENCAST_VERSION      5u
 #define SCREENCAST_PIXFMT_H264  1u
@@ -63,6 +60,8 @@ _Static_assert(SCREENCAST_FRAM_HEAD + TG_LIVEVIEW_CLEAN_FRAME_MAX <= TG_LIMIT_SC
                "a drone frame fits a record");
 
 uint64_t now_us(void);
+/* the bridge's log (bridge.log, under its quota) */
+void vlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* the bridge was asked to exit (SIGTERM or SIGINT) */
 int stopping(void);
 /* $TG_RUN_DIR/<name>, default tinkerglass's run/screencast */

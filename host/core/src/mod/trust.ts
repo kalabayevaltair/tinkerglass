@@ -1,5 +1,6 @@
 import proxyContract from "../../../../contract/mod-proxy.json" with { type: "json" };
 import { decodeStatement, GITHUB_ACTIONS_ISSUER, verifyAttestation, type AttestationVerdict } from "../sigstore.ts";
+import { VOUCH_PREDICATE } from "../sigstore-sign.ts";
 import type { ModSource } from "./source.ts";
 
 /**
@@ -28,8 +29,23 @@ export const SIGNIN_ISSUERS: readonly string[] = [
   "https://github.com/login/oauth", "https://accounts.google.com", "https://login.microsoftonline.com",
 ];
 
+/** GitHub account names; an entry with a "/" is a repository, see `repositoryMaintainers` */
 export const githubMaintainers = (policy: Pick<TrustPolicy, "maintainers">): string[] =>
-  policy.maintainers.filter((name) => !name.includes("@"));
+  policy.maintainers.filter((name) => !name.includes("@") && !name.includes("/"));
+/**
+ * Repositories (`owner/repo`) whose `VOUCH_WORKFLOW` vouches for mods on behalf of the maintainers,
+ * such as the mod review's `/attest`. Narrower than an account: only a vouch statement (not any
+ * attestation), only signed by that one workflow file on the repository's `main` branch, so neither
+ * a branch nor another workflow of the repository can sign.
+ */
+export const repositoryMaintainers = (policy: Pick<TrustPolicy, "maintainers">): string[] =>
+  policy.maintainers.filter((name) => name.includes("/")).map((name) => name.toLowerCase());
+/** The workflow file of an `owner/repo` maintainer that signs its vouches (`tg mod attest` in Actions) */
+export const VOUCH_WORKFLOW = "mod-attest.yml";
+/** The Fulcio Build Signer URI (the workflow file at its ref) a vouch of `owner/repo` must carry */
+const VOUCH_SIGNER = `/.github/workflows/${VOUCH_WORKFLOW}@refs/heads/main`;
+const vouchedBy = (signer: string | undefined, repository: string): boolean =>
+  !!signer?.endsWith(VOUCH_SIGNER) && signer.slice(0, -VOUCH_SIGNER.length).toLowerCase() === `https://github.com/${repository}`;
 const emailMaintainers = (policy: Pick<TrustPolicy, "maintainers">): string[] =>
   policy.maintainers.filter((name) => name.includes("@")).map((email) => email.toLowerCase());
 
@@ -106,6 +122,8 @@ export async function assessBundle(
   if (provenance) roles.push("provenance");
   if (provenance && signer.owner === policy.org.toLowerCase()) roles.push("org");
   if (signer && githubMaintainers(policy).some((name) => name.toLowerCase() === signer.owner)) roles.push("maintainer");
+  else if (signer && repositoryMaintainers(policy).includes(`${signer.owner}/${signer.repo}`) &&
+      vouchedBy(identity.signer, `${signer.owner}/${signer.repo}`) && decodeStatement(bundle).predicateType === VOUCH_PREDICATE) roles.push("maintainer");
   return { verdict, roles };
 }
 

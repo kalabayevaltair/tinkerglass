@@ -4,9 +4,8 @@
  * Adds tinkerglass' own interfaces after DJI's stock ones:
  *   0-1 RNDIS, 2 mass storage, 3 DJI bulk, 4 DUML  (as in DJI's own mode)
  *   5-7 placeholders without endpoints (DJI Assistant claims 3-7 by number)
- *   8 ADB, 9 control 0 (usually the web app or tg), 10 control 1 (usually
- *   the PC app), 11 video
- * The two control interfaces are identical: same protocol, same data. The mode
+ *   8 ADB, 9-10 the two link interfaces
+ * The link interfaces are identical (a host claims the lowest free one). The mode
  * name contains mass_storage because DJI's vold exports the SD card only then;
  * RNDIS serves USB-host streamers as in stock. boot.rc holds the init side:
  * dji.tinkerglass.usb=1 creates and mounts the functions and starts tg-usbd
@@ -38,14 +37,21 @@
 
 #include "tgd.h"
 
+#ifdef TG_FLAT
+/* The flat layout (Goggles N3) has no USB mode of ours: init takes no such request under enforcing. */
+int usb_mode_enabled(void) { return 0; }
+int usb_mode_active(void) { return 0; }
+int usb_old_rc_loaded(void) { return 0; }
+void usb_mode_start(void) {}
+#else
+
 #define GADGET_UDC "/sys/kernel/config/usb_gadget/g1/UDC"
 #define PROP_MAX 92   /* PROP_VALUE_MAX */
 #define FFS_DIR "/dev/usb-ffs/"
 /* the placeholders have no endpoints; tg-usbd writes their descriptors before these exist */
 static const char *const EPS[] = {
-    FFS_DIR TG_USB_FUNCTIONS_CONTROL0 "/ep2",
-    FFS_DIR TG_USB_FUNCTIONS_CONTROL1 "/ep2",
-    FFS_DIR TG_USB_FUNCTIONS_VIDEO "/ep2",
+    FFS_DIR TG_USB_FUNCTIONS_LINK0 "/ep2",
+    FFS_DIR TG_USB_FUNCTIONS_LINK1 "/ep2",
 };
 
 static void setting_path(char *p, size_t n) { tgc_join(p, n, TG_PATH_STATE, TG_FILE_USB_MODE); }
@@ -72,22 +78,42 @@ int usb_mode_active(void) {
     return tgc_read(p, udc, sizeof udc) > 0 && udc[0] != '\n';
 }
 
-#define LAYOUT_PROP "dji.tinkerglass.usb_layout"   /* boot.rc sets it to its mode name */
+#define LAYOUT_PROP "dji.tinkerglass.usb_layout"   /* boot.rc sets it to the contract's usb.layout */
 
 static int ffs_exists(const char *name) {
     char p[TGC_PATH_MAX];
     return tgc_exists(P(p, name));
 }
 
-/* Has init set up the functions from an rc with another USB layout (an update without a restart)?
- * The rc's setup action records its layout first; an rc without it or with another one knows no
- * handler for this mode. Parsing the new rc would not help: its dji.tinkerglass.usb=1 action does
- * not fire again, the property already is 1. */
-int usb_old_rc_loaded(void) {
+/* The layout the installed boot.rc records ("" for one from before layouts), else this build's.
+ * Not simply this build's: a host's server compiles this file and is often newer than the
+ * installed version. */
+static void installed_layout(char *out, size_t n) {
+    static const char key[] = "setprop " LAYOUT_PROP " ";
+    char p[TGC_PATH_MAX], rc[16384];
+    snprintf(out, n, "%s", TG_USB_LAYOUT);
+    if (tgc_read(P(p, TG_PATH_BOOT_RC), rc, sizeof rc) <= 0) return;
+    const char *v = strstr(rc, key);
+    v = v ? v + sizeof key - 1 : "";
+    snprintf(out, n, "%.*s", (int)strcspn(v, " \r\n"), v);
+}
+
+/* Has init set up the functions from an rc with another layout than `want`? The rc's setup action
+ * records its layout first; an rc with another one knows no handler for this mode. Parsing the new
+ * rc would not help: its dji.tinkerglass.usb=1 action does not fire again, the property already
+ * is 1. */
+static int loaded_other_than(const char *want) {
     char v[PROP_MAX] = "";
-    if (!ffs_exists(FFS_DIR TG_USB_FUNCTIONS_CONTROL0)) return 0;
+    if (!ffs_exists(FFS_DIR TG_USB_FUNCTIONS_LINK0)) return 0;
     plat_prop_get(LAYOUT_PROP, v, sizeof v);
-    return strcmp(v, TG_USB_CONFIG_MODE) != 0;
+    return strcmp(v, want) != 0;
+}
+
+/* An update without a restart: what a restart would load differs from what init runs. */
+int usb_old_rc_loaded(void) {
+    char want[PROP_MAX];
+    installed_layout(want, sizeof want);
+    return loaded_other_than(want);
 }
 
 /* Which boot.rc has init parsed? 1 this version's, -1 one with another layout, 0 none. A boot
@@ -96,14 +122,14 @@ int usb_old_rc_loaded(void) {
  * a ping with its layout (older ones with 1). */
 static int rc_state(void) {
     char v[PROP_MAX] = "";
-    if (usb_old_rc_loaded()) return -1;
-    if (ffs_exists(FFS_DIR TG_USB_FUNCTIONS_CONTROL0)) return 1;
+    if (loaded_other_than(TG_USB_LAYOUT)) return -1;
+    if (ffs_exists(FFS_DIR TG_USB_FUNCTIONS_LINK0)) return 1;
     plat_prop_set("dji.tinkerglass.pong", "0");
     plat_prop_set("dji.tinkerglass.ping", "0");
     plat_prop_set("dji.tinkerglass.ping", "1");
     for (int i = 0; i < 15; i++) {
         plat_prop_get("dji.tinkerglass.pong", v, sizeof v);
-        if (v[0] && strcmp(v, "0")) return strcmp(v, TG_USB_CONFIG_MODE) ? -1 : 1;
+        if (v[0] && strcmp(v, "0")) return strcmp(v, TG_USB_LAYOUT) ? -1 : 1;
         tgc_sleep_ms(100);
     }
     return 0;
@@ -192,7 +218,7 @@ static int cmd_usb_enter(void) {
     tgc_log('I', "usb", "switching in 3000 ms (init service)");
     tgc_sleep_ms(3000);
     enter();
-    printf("{\"ok\":true,\"active\":%s}\n", usb_mode_active() ? "true" : "false");
+    printf("%s\n", usb_mode_active() ? "in the tinkerglass USB mode" : "not in the tinkerglass USB mode (see the log)");
     return 0;
 }
 
@@ -201,7 +227,7 @@ static int cmd_usb_enter(void) {
 static int cmd_usb_switch(void) {
     if (!usb_mode_enabled()) return tgd_fail("the USB mode is off (tgd usb on)");
     if (usb_mode_active()) {
-        printf("{\"ok\":true,\"switching\":false,\"active\":true}\n");
+        printf("already in the tinkerglass USB mode\n");
         return 0;
     }
     tgc_log('I', "usb", "USB mode requested by the host");
@@ -215,7 +241,7 @@ static int cmd_usb_switch(void) {
         plat_service_state(SWITCH_SERVICE, st, sizeof st);
     }
     if (!st[0]) return tgd_fail("init has no " SWITCH_SERVICE " service: an older boot.rc is loaded; restart the goggles once");
-    printf("{\"ok\":true,\"switching\":true,\"active\":false}\n");
+    printf("switching to the tinkerglass USB mode in about 3 s: ADB drops for a few seconds\n");
     return 0;
 }
 
@@ -236,8 +262,9 @@ int cmd_usb(const char *arg) {
     }
     char cfg[PROP_MAX] = "";
     plat_prop_get("sys.usb.config", cfg, sizeof cfg);
-    printf("{\"ok\":true,\"enabled\":%s,\"active\":%s,\"restart\":%s,\"config\":\"%s\"}\n",
-           usb_mode_enabled() ? "true" : "false", usb_mode_active() ? "true" : "false",
-           usb_old_rc_loaded() ? "true" : "false", cfg);
+    printf("USB mode %s at boot start, %s now (sys.usb.config %s)%s\n", usb_mode_enabled() ? "on" : "off",
+           usb_mode_active() ? "active" : "not active", cfg,
+           usb_old_rc_loaded() ? "; restart the goggles once: an older boot.rc is loaded" : "");
     return 0;
 }
+#endif

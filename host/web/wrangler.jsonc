@@ -1,4 +1,4 @@
-// Cloudflare Workers, static assets only (no main): the site that `./tg web --build` builds
+// Cloudflare Workers, static assets only (no main): the site that `tg web --build` builds
 // into ./build (CI downloads its site artifact there). Wrangler runs in this folder.
 // Production: worker "tinkerglass" (site.yml, `wrangler deploy`) on tinkerglass.org.
 // Main: worker "tinkerglass-dev" has its own config, wrangler.dev.jsonc.

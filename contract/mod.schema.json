@@ -186,7 +186,7 @@
         "libs": { "$ref": "#/$defs/strings" },
         "cflags": { "$ref": "#/$defs/strings" },
         "include": { "$ref": "#/$defs/strings" },
-        "use": { "type": "array", "items": { "enum": ["ui", "nanopb", "usbvideo"] } }
+        "use": { "type": "array", "items": { "enum": ["ui", "nanopb"] } }
       }
     },
     "imageUnit": {
@@ -196,7 +196,9 @@
       "properties": {
         "src": { "$ref": "#/$defs/relativePath" },
         "ld": { "$ref": "#/$defs/relativePath" },
-        "max": { "type": "integer", "minimum": 1 }
+        "max": { "type": "integer", "minimum": 1 },
+        "cflags": { "type": "array", "items": { "type": "string" }, "description": "extra compiler flags for this image (e.g. -Os -nostdlib for tiny radio images)" },
+        "ldflags": { "type": "array", "items": { "type": "string" }, "description": "extra linker flags for this image (e.g. --gc-sections)" }
       }
     },
     "buildProto": {

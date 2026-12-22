@@ -810,7 +810,7 @@ static tg_ui *open_common(const char *app, int popup, int x, int y, int w, int h
     char fonts[TGC_PATH_MAX];
     const char *fe = getenv("TG_UI_FONTS");      /* host previews: the repo's font dir */
     if (fe && *fe) snprintf(fonts, sizeof fonts, "%s", fe);
-    else tgc_join(fonts, sizeof fonts, TG_PATH_CURRENT, TG_FILE_UI_FONTS);
+    else tgc_join(fonts, sizeof fonts, tgc_current_dir(), TG_FILE_UI_FONTS);
     ui->px = calloc((size_t)TG_UI_W * TG_UI_H, 4);
     if (!ui->px || ui_fonts_load(ui, fonts) < 0) goto fail;
     tg_ui_load_palette(ui);   /* the theme in force, for programs that never poll the file */
@@ -870,7 +870,7 @@ tg_ui *tg_ui_open_canvas(const char *app) {
     char fonts[TGC_PATH_MAX];
     const char *fe = getenv("TG_UI_FONTS");
     if (fe && *fe) snprintf(fonts, sizeof fonts, "%s", fe);
-    else tgc_join(fonts, sizeof fonts, TG_PATH_CURRENT, TG_FILE_UI_FONTS);
+    else tgc_join(fonts, sizeof fonts, tgc_current_dir(), TG_FILE_UI_FONTS);
     ui->px = calloc((size_t)TG_UI_W * TG_UI_H, 4);
     if (ui->px && ui_fonts_load(ui, fonts) == 0) return ui;
     tg_ui_close(ui);

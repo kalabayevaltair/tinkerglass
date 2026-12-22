@@ -52,7 +52,7 @@
       <details class="att" class:failed={!verdict.verified} open={!verdict.verified}>
         <summary>
           <span class="caret" aria-hidden="true"></span>
-          <h3 title={predicateNote(statement.predicateType)}>{predicateLabel(statement.predicateType)}</h3>
+          <h3 title={predicateNote(statement.predicateType, verdict.identity)}>{predicateLabel(statement.predicateType)}</h3>
           <span class="meta">
             {#if view.repo}<span>{view.repo.name}</span>{/if}
             {#if view.ref}<span>{view.ref.name}</span>{/if}

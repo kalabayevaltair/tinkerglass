@@ -2,11 +2,12 @@
 // one place for `tg boot`/`tg status` and the web app. The behaviour is tgd's (session.c, boot.c;
 // docs/safety.md); the numbers come from the contract.
 import { device } from "./contract.ts";
+import { SessionMode } from "./gen/tinkerglass-control.ts";
 import type { TgdStatus } from "./tgd.ts";
 
 const count = (n: number) => ["no", "one", "two", "three", "four"][n] ?? String(n);
 
-/** The rules, in plain words. `again` names how to switch it on again ("here", "./tg boot on"). */
+/** The rules, in plain words. `again` names how to switch it on again ("here", "tg boot on"). */
 export function bootStartNote(again = "here") {
   return {
     what: "The mods start by themselves at every normal power-on, about 20 s in, after the stock menu.",
@@ -39,29 +40,29 @@ export type BootStartState =
   | "unavailable"   // this firmware has no known boot trigger
   | "off"
   | "on"
-  | "paused"        // armed, but tgd turned it off until it is armed again
-  | "unknown";      // tgd could not read its state (the ADB shell where SELinux stays enforcing)
+  | "paused";       // armed, but tgd turned it off until it is armed again
 
-/** Why tgd could not read its boot state, or null. tgd's directory check says "cannot stat …"
- *  only when a directory exists but may not be looked at (missing is "… missing"): then armed,
- *  the kill switch and the attempts are not known, whatever status says. */
-export function stateUnreadable(s: TgdStatus | null): string | null {
-  return s?.tree?.startsWith("cannot stat") ? s.tree : null;
+/** The starts that stay counted as failed. tgd counts a boot start as an attempt from the moment
+ *  it starts and gives it back at the health check, so the boot session still running is not one. */
+export function failedStarts(s: TgdStatus | null): number {
+  if (!s) return 0;
+  const boot = s.session.running && s.session.info?.mode === SessionMode.BOOT;
+  return Math.max(0, s.attempts - (boot ? 1 : 0));
 }
 
 /** Why an armed boot start does nothing until it is switched on again; null when it will run. */
 export function bootStartPause(s: TgdStatus | null): string | null {
   if (!s?.armed) return null;
-  if (s.attempts >= s.attempts_max)
-    return `${count(s.attempts)} starts in a row didn't run ${device.limits.health_check_s} s without trouble`;
+  const failed = failedStarts(s);
+  if (failed >= s.attempts_max)
+    return `${count(failed)} starts in a row didn't run ${device.limits.health_check_s} s without trouble`;
   if (s.build.installed && s.build.current !== s.build.installed) return "the goggles' firmware changed since the install";
-  if (s.boot_trigger === false) return "the boot hook is missing (DJI cleared the cache)";
+  if (s.boot_trigger === false) return "the boot trigger is missing (DJI cleared the cache or updated the goggles)";
   return null;
 }
 
 export function bootStartState(s: TgdStatus | null, firmwareHasTrigger: boolean): BootStartState {
   if (!firmwareHasTrigger) return "unavailable";
-  if (stateUnreadable(s)) return "unknown";
   if (!s?.armed) return "off";
   return bootStartPause(s) ? "paused" : "on";
 }

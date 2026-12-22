@@ -13,7 +13,7 @@ mkdir -p "$OUT"
 export TG_RUN_DIR="$OUT/run"
 mkdir -p "$TG_RUN_DIR"
 CC="${HOST_CC:-gcc}"
-INC="-I$SRC -I$SRC/gen -I$ROOT/device/lib/nanopb -I$ROOT/device/lib/usbvideo -I$ROOT/device/sdk"
+INC="-I$SRC -I$SRC/gen -I$ROOT/device/lib/nanopb -I$ROOT/device/sdk"
 CF="-std=gnu11 -Wall -Wextra -Wno-unused-parameter -pthread -g"
 PB="$SRC/gen/eyepiece-rpc.pb.c $ROOT/device/lib/nanopb/pb_common.c $ROOT/device/lib/nanopb/pb_encode.c $ROOT/device/lib/nanopb/pb_decode.c"
 

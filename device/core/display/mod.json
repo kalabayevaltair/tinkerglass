@@ -2,10 +2,10 @@
   "schema": 2,
   "id": "core.display",
   "name": "Display",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "summary": "Counts the UI's frames for the health check, lets apps hide the UI plane and keep the buttons while they show their own picture, takes screenshots, opens the console when the joystick is pushed left on the home screen, can turn off the double tap that opens Real View.",
   "license": "AGPL-3.0-or-later",
-  "build": { "preload": { "src": ["display.c"], "cflags": ["-U_FORTIFY_SOURCE"] } },
+  "build": { "preload": { "src": ["display.c", "../../runtime/common/tgc.c"], "cflags": ["-U_FORTIFY_SOURCE"] } },
   "config": {
     "status_icons": { "type": "enum", "label": "Status icons", "default": "all", "options": ["all", "active", "off"], "live": true, "help": "The status pills mods declare, on the goggles' screen next to DJI's own readouts. all: every pill, coloured when on and muted grey when off. active: only those that are on. off: none." },
     "double_tap": { "type": "bool", "label": "Double tap opens Real View", "default": true, "live": true, "help": "DJI's double tap on the goggles opens the front cameras' Real View. Off: a double tap no longer opens it; one while Real View is open still closes it." },

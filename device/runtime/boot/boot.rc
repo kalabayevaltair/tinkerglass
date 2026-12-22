@@ -17,7 +17,7 @@ on property:dji.tinkerglass.boot=1
 
 # tgd asks whether this rc is loaded and which USB layout it has (tgd usb switch, usb.c rc_state)
 on property:dji.tinkerglass.ping=1
-    setprop dji.tinkerglass.pong tinkerglass,rndis,mass_storage
+    setprop dji.tinkerglass.pong links-v1
 
 service tinkerglass_boot /vendor/tinkerglass/current/bin/tgd boot
     user root
@@ -42,8 +42,8 @@ service tinkerglass_usbswitch /vendor/tinkerglass/current/bin/tgd usb enter
 # tinkerglass USB mode (tgd usb.c, tg-usbd; `tgd usb off` turns it off). Interfaces 0-4 as in
 # DJI's stock mode (RNDIS 0-1, mass storage 2, DJI bulk 3, DUML 4, endpoints included),
 # placeholders 5-7 without endpoints (DJI Assistant's driver claims 3-7 by number), ADB 8,
-# control 0 at 9 (usually the web app), control 1 at 10 (usually the PC app), video at 11:
-# 9 IN / 8 OUT of the controller's 11 / 11 endpoints. The mode name contains mass_storage
+# the two link interfaces at 9 and 10 (identical: a host claims the lowest free one):
+# 8 IN / 7 OUT of the controller's 11 / 11 endpoints. The mode name contains mass_storage
 # because DJI's vold exports the SD card only then. One FunctionFS function per interface;
 # tg-usbd holds their ep0 and init restarts it. tgd sets dji.tinkerglass.usb after the boot
 # gates (the BACK bypass included), waits for the endpoints, then sets sys.usb.config the way
@@ -51,25 +51,22 @@ service tinkerglass_usbswitch /vendor/tinkerglass/current/bin/tgd usb enter
 # usb.* values (an rc file cannot include them); tg build checks that they match.
 on property:dji.tinkerglass.usb=1
     # first: tgd tells by it whether the loaded rc is this one (usb.c, usb_old_rc_loaded)
-    setprop dji.tinkerglass.usb_layout tinkerglass,rndis,mass_storage
+    setprop dji.tinkerglass.usb_layout links-v1
     mkdir /sys/kernel/config/usb_gadget/g1/functions/ffs.tgp5
     mkdir /sys/kernel/config/usb_gadget/g1/functions/ffs.tgp6
     mkdir /sys/kernel/config/usb_gadget/g1/functions/ffs.tgp7
     mkdir /sys/kernel/config/usb_gadget/g1/functions/ffs.tgc0
     mkdir /sys/kernel/config/usb_gadget/g1/functions/ffs.tgc1
-    mkdir /sys/kernel/config/usb_gadget/g1/functions/ffs.tgv
     mkdir /dev/usb-ffs/tgp5 0770 root root
     mkdir /dev/usb-ffs/tgp6 0770 root root
     mkdir /dev/usb-ffs/tgp7 0770 root root
     mkdir /dev/usb-ffs/tgc0 0770 root root
     mkdir /dev/usb-ffs/tgc1 0770 root root
-    mkdir /dev/usb-ffs/tgv 0770 root root
     mount functionfs tgp5 /dev/usb-ffs/tgp5 no_disconnect=1
     mount functionfs tgp6 /dev/usb-ffs/tgp6 no_disconnect=1
     mount functionfs tgp7 /dev/usb-ffs/tgp7 no_disconnect=1
     mount functionfs tgc0 /dev/usb-ffs/tgc0 no_disconnect=1
     mount functionfs tgc1 /dev/usb-ffs/tgc1 no_disconnect=1
-    mount functionfs tgv /dev/usb-ffs/tgv no_disconnect=1
     start tinkerglass_usbd
 
 service tinkerglass_usbd /vendor/tinkerglass/current/bin/tg-usbd
@@ -81,7 +78,6 @@ service tinkerglass_usbd /vendor/tinkerglass/current/bin/tg-usbd
 on property:sys.usb.config=none
     rm /sys/kernel/config/usb_gadget/g1/configs/c.1/f9
     rm /sys/kernel/config/usb_gadget/g1/configs/c.1/f10
-    rm /sys/kernel/config/usb_gadget/g1/configs/c.1/f11
     rm /sys/kernel/config/usb_gadget/g1/os_desc/c.1
     write /sys/kernel/config/usb_gadget/g1/os_desc/use 0
     write /sys/kernel/config/usb_gadget/g1/bcdDevice 0x0504
@@ -90,7 +86,7 @@ on property:sys.usb.config=tinkerglass,rndis,mass_storage
     start adbd
     wait /dev/usb-ffs/adb/ep2 5
     write /sys/kernel/config/usb_gadget/g1/configs/c.1/strings/0x409/configuration "tinkerglass,rndis,mass_storage"
-    write /sys/kernel/config/usb_gadget/g1/bcdDevice 0x0541
+    write /sys/kernel/config/usb_gadget/g1/bcdDevice 0x0542
     write /sys/kernel/config/usb_gadget/g1/os_desc/use 1
     write /sys/kernel/config/usb_gadget/g1/os_desc/b_vendor_code 0xcd
     write /sys/kernel/config/usb_gadget/g1/os_desc/qw_sign MSFT100
@@ -104,7 +100,6 @@ on property:sys.usb.config=tinkerglass,rndis,mass_storage
     symlink /sys/kernel/config/usb_gadget/g1/functions/ffs.adb /sys/kernel/config/usb_gadget/g1/configs/c.1/f8
     symlink /sys/kernel/config/usb_gadget/g1/functions/ffs.tgc0 /sys/kernel/config/usb_gadget/g1/configs/c.1/f9
     symlink /sys/kernel/config/usb_gadget/g1/functions/ffs.tgc1 /sys/kernel/config/usb_gadget/g1/configs/c.1/f10
-    symlink /sys/kernel/config/usb_gadget/g1/functions/ffs.tgv /sys/kernel/config/usb_gadget/g1/configs/c.1/f11
     symlink /sys/kernel/config/usb_gadget/g1/configs/c.1 /sys/kernel/config/usb_gadget/g1/os_desc/c.1
     write /sys/kernel/config/usb_gadget/g1/UDC "f9100000.usb"
     setprop sys.usb.state ${sys.usb.config}

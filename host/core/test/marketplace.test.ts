@@ -143,7 +143,8 @@ test("planner enforces device file-count and path-length boundaries", async () =
   const selection = { mods: [], bootStart: false };
   const data = new Uint8Array();
   const sha256 = await sha256Hex(data);
-  for (let i = 0; i < device.limits.max_files - 2; i++) {
+  const generated = (await makePlan(b, selection, null)).files.length;   // menu, settings, the manifests
+  for (let i = 0; i < device.limits.max_files - generated; i++) {
     const path = `assets/${i}`;
     b.meta.runtime.files.push({ path, size: 0, sha256, mode: "0644", label: "file" });
     b.files.set(path, data);
@@ -395,7 +396,7 @@ test("local checkout panel survives temporary preview with indexed metadata", as
   assert.equal(preview.changes[0].to.panel, true);
 });
 
-test("installed snapshots accept newer SDK metadata but reject malformed SDKs", async () => {
+test("installed snapshots accept newer SDK metadata and mark malformed SDKs incompatible", async () => {
   const path = "mods/alpha/alpha.so";
   const data = strToU8("library");
   const meta: ModReleaseMeta = {
@@ -435,7 +436,8 @@ test("installed snapshots accept newer SDK metadata but reject malformed SDKs", 
     assert.ok(snapshot);
     const installed = snapshot.mods.find((item) => item.id === "alpha");
     assert.ok(local ? installed?.local : installed?.release);
-    await assert.rejects(snapshotFor("not-semver"), /invalid (local|installed) release/);
+    const malformed = (await snapshotFor("not-semver"))?.mods.find((item) => item.id === "alpha");
+    assert.match(malformed?.incompatible?.reason ?? "", /unknown (local )?release format/);
   }
 });
 
@@ -461,28 +463,26 @@ test("installed snapshot verifies indexed release metadata and identifies legacy
     ...plan.files.map((file): [string, string] => [`${root}/${file.path}`, new TextDecoder().decode(file.data)]),
   ]);
   let current = {
-    ok: true, installed: true, dir: plan.dir, version: plan.version,
+    installed: true, dir: plan.dir, version: plan.version,
     mods: plan.mods.map((m) => ({
       id: m.manifest.id, version: m.manifest.version, kind: m.manifest.id.startsWith("core.") ? "core" : "mod",
     })),
   };
   let statusCalls = 0;
   let changeStatus = false;
-  const dev: Device = {
-    label: "fake",
-    sh: async (cmd) => {
-      if (cmd.startsWith("if [ -x ")) {
-        statusCalls++;
-        return { code: 0, out: JSON.stringify(changeStatus && statusCalls % 2 === 0 ? { ...current, dir: "v0.2.0-00000000" } : current) };
-      }
-      const match = /^head -c (\d+) '([^']+)'$/.exec(cmd);
-      if (!match || !files.has(match[2])) return { code: 1, out: "missing" };
-      return { code: 0, out: files.get(match[2])!.slice(0, Number(match[1])) };
+  const g = {
+    status: async () => {
+      statusCalls++;
+      return (changeStatus && statusCalls % 2 === 0 ? { ...current, dir: "v0.2.0-00000000" } : current) as unknown as TgdStatus;
     },
-    push: async () => { throw new Error("unexpected push"); },
-    pull: async () => { throw new Error("unexpected pull"); },
-  };
-  const snapshot = await readInstalledMods(dev);
+    link: {
+      readWhole: async (filePath: string, limit: number) => {
+        if (!files.has(filePath)) return null;
+        return new TextEncoder().encode(files.get(filePath)!).slice(0, limit);
+      },
+    },
+  } as unknown as Parameters<typeof readInstalledMods>[0];
+  const snapshot = await readInstalledMods(g);
   assert.equal(snapshot?.mods[0].release?.identity.source, source.url);
   assert.equal(snapshot?.mods[0].release?.identity.releaseId, 12);
   assert.equal(snapshot?.mods[0].release?.manifest.version, "1.0.0");
@@ -505,19 +505,19 @@ test("installed snapshot verifies indexed release metadata and identifies legacy
   const metadataPath = `${root}/mods/alpha/release.json`;
   const original = files.get(metadataPath)!;
   files.set(metadataPath, original.replace('"releaseId":12', '"releaseId":13'));
-  await assert.rejects(readInstalledMods(dev), /metadata hash mismatch/);
+  await assert.rejects(readInstalledMods(g), /metadata hash mismatch/);
   files.set(metadataPath, original);
   files.delete(metadataPath);
-  await assert.rejects(readInstalledMods(dev), /failed/);
+  await assert.rejects(readInstalledMods(g), /missing/);
   files.set(metadataPath, original);
   changeStatus = true;
   statusCalls = 0;
-  await assert.rejects(readInstalledMods(dev), /changed while reading/);
+  await assert.rejects(readInstalledMods(g), /changed while reading/);
   changeStatus = false;
   files.set(`${root}/index`, plan.index.replace(/(file [^\n]+ [0-9a-f]{63})[0-9a-f]/, "$1f"));
   if (files.get(`${root}/index`) === plan.index)
     files.set(`${root}/index`, plan.index.replace(/(file [^\n]+ [0-9a-f]{63})f/, "$10"));
-  await assert.rejects(readInstalledMods(dev), /index identity mismatch/);
+  await assert.rejects(readInstalledMods(g), /index identity mismatch/);
 
   const badMetadata = JSON.parse(original) as { mod: { files: { sha256: string }[] } };
   badMetadata.mod.files[0].sha256 = "0".repeat(64);
@@ -533,5 +533,5 @@ test("installed snapshot verifies indexed release metadata and identifies legacy
   files.set(`${badRoot}/index`, badPlan.index);
   files.set(`${badRoot}/${releasePath}`, new TextDecoder().decode(badBytes));
   current = { ...current, dir: badPlan.dir };
-  await assert.rejects(readInstalledMods(dev), /installed file metadata mismatch/);
+  await assert.rejects(readInstalledMods(g), /installed file metadata mismatch/);
 });

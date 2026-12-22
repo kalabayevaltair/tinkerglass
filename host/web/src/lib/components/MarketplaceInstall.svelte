@@ -140,14 +140,12 @@
     busy = true;
     error = "";
     preview = null;
+    const requested = selectedMods, removals = remove, chosenFiles = files, installed = snapshot, local = selectedLocal;
     try {
-      preview = await app.previewMarketplace(
-        selectedMods,
-        remove,
-        files,
-        snapshot,
-        selectedLocal,
-      );
+      const ready = await app.previewMarketplace(requested, removals, chosenFiles, installed, local);
+      // a selection that changed while it ran makes this plan stale
+      if (requested !== selectedMods || removals !== remove || chosenFiles !== files || installed !== snapshot || local !== selectedLocal) return;
+      preview = ready;
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -178,15 +176,6 @@
       </p>
     </div>
     {#if !app.status?.installed}<ExperimentalWarning />{/if}
-    {#if app.legacy?.running}
-      <p class="note warn" role="alert">
-        natartos is running. Restart the goggles before installing.
-      </p>
-    {:else if app.legacy?.present}
-      <p class="note plain">
-        Installing replaces natartos. A temporary install leaves it alone.
-      </p>
-    {/if}
     <p class="note info">
       Mods run with device privileges. Check each repository or ZIP before
       installing. Settings and data are kept.
@@ -200,6 +189,14 @@
     <p class="small muted">
       Click on a title for details and manifest.
     </p>
+    {#if installed.some((mod) => mod.incompatible)}
+      <p class="note warn">
+        {installed.filter((mod) => mod.incompatible).map((mod) => `${mod.id} ${mod.version}`).join(", ")}
+        {installed.filter((mod) => mod.incompatible).length === 1 ? "was" : "were"} built for another tinkerglass version
+        and cannot stay installed. Each one is selected with its current marketplace release; one without a release is
+        removed.
+      </p>
+    {/if}
     {#if installed.some(isLegacyMod)}
       <p class="note info">
         Some installed mods predate the marketplace. Each one is selected with
@@ -350,25 +347,23 @@
             onclick={() => apply(false)}
             disabled={busy ||
               adding ||
-              !!app.busy ||
-              !!app.legacy?.running}
+              !!app.busy}
           >
             {preview.downgrade
               ? "Downgrade permanently"
               : preview.snapshot?.ram
-                ? "End try and install this plan"
-                : "Install this plan"}
+                ? "End try and apply this plan"
+                : "Apply this plan"}
           </button>{/if}
-        <button
+        {#if app.backend.ram}<button
           onclick={() => apply(true)}
           disabled={busy ||
             adding ||
             !!app.busy ||
-            !!app.legacy?.running ||
             !fitsRamInstall(preview.prepared.plan)}
         >
           Try until restart
-        </button>
+        </button>{/if}
         <button
           class="ghost"
           onclick={() => {

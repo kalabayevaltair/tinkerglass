@@ -80,7 +80,9 @@
 
 #include "tg_popup.h"
 #include "tg_request.h"
+#include "tg_sym.h"
 #include "tg.h"
+#include "tgc.h"
 #include "keyfilter.h"
 #include "slide.h"
 #include "tutorial.h"
@@ -225,7 +227,7 @@ int duss_hal_display_push_frame(void *handle, int plane, void *frame) {
     }
     if (plane == g_gui_plane) __atomic_store_n(&g_gui_last, frame, __ATOMIC_RELAXED);
     if (!g_real_push_frame)   /* preloaded into a process where we were never initialised */
-        g_real_push_frame = (push_frame_fn)dlsym(RTLD_NEXT, "duss_hal_display_push_frame");
+        g_real_push_frame = (push_frame_fn)tg_sym_next("duss_hal_display_push_frame", (const void *)duss_hal_display_push_frame);
     return g_real_push_frame ? g_real_push_frame(handle, plane, frame) : 0;
 }
 
@@ -401,8 +403,8 @@ static XPoint g_pop_spare_sz;
 
 /* McTutorial::Manager::init() */
 __attribute__((visibility("default"))) void _ZN10McTutorial7Manager4initEv(void *self) {
-    void (*real)(void *) = (void (*)(void *))dlsym(RTLD_NEXT, "_ZN10McTutorial7Manager4initEv");
-    uint64_t was = tutorial_clear(self, dlsym(RTLD_NEXT, "_ZN10McTutorial7Manager15runStateMachineEv"));
+    void (*real)(void *) = (void (*)(void *))tg_sym_next("_ZN10McTutorial7Manager4initEv", (const void *)_ZN10McTutorial7Manager4initEv);
+    uint64_t was = tutorial_clear(self, tg_sym_next("_ZN10McTutorial7Manager15runStateMachineEv", (const void *)_ZN10McTutorial7Manager4initEv));
     if (was && H) TG_LOG(H, TG_INFO, "the tutorial's state pointer was 0x%llx before its init: cleared", (unsigned long long)was);
     if (real) real(self);
 }
@@ -410,21 +412,21 @@ __attribute__((visibility("default"))) void _ZN10McTutorial7Manager4initEv(void 
 typedef int (*needs_update_fn)(void *root);
 __attribute__((visibility("default"))) int CoreRoot__DoesNeedUpdate(void *root) {
     static needs_update_fn real;
-    if (!real) real = (needs_update_fn)dlsym(RTLD_NEXT, "CoreRoot__DoesNeedUpdate");
+    if (!real) real = (needs_update_fn)tg_sym_next("CoreRoot__DoesNeedUpdate", (const void *)CoreRoot__DoesNeedUpdate);
     __atomic_store_n(&g_root, root, __ATOMIC_RELAXED);
     return real ? real(root) : 0;
 }
 
 static int ew_load(void) {
     if (g_ew_ok >= 0) return g_ew_ok;
-#define S(f, n) (*(void **)&E.f = dlsym(RTLD_DEFAULT, n))
+#define S(f, n) (*(void **)&E.f = tg_sym(n))
     g_ew_ok = S(create_bmp, "EwCreateBitmap") && S(lock_bmp, "EwLockBitmap") && S(unlock_bmp, "EwUnlockBitmap") &&
               S(new_obj, "EwNewObjectIndirect") && S(vmt_res_bmp, "__vmt_ResourcesBitmap") &&
               S(vmt_image, "__vmt_ViewsImage") && S(set_bounds, "CoreRectView__OnSetBounds") &&
               S(set_bitmap, "ViewsImage_OnSetBitmap") && S(add, "CoreGroup__Add") &&
               S(remove, "CoreGroup__Remove") && S(invalidate, "CoreGroup__InvalidateArea") &&
               S(vmt_group, "__vmt_CoreGroup");
-    E.set_enabled = (void (*)(void *, int))dlsym(RTLD_DEFAULT, "CoreGroup_OnSetEnabled");
+    E.set_enabled = (void (*)(void *, int))tg_sym("CoreGroup_OnSetEnabled");
 #undef S
     if (!g_ew_ok) TG_LOG(H, TG_WARN, "popup: UI symbols missing; popups unavailable");
     return g_ew_ok;
@@ -519,6 +521,10 @@ static void popup_apply(void *arg) {
         E.set_bounds(view, local);
         E.set_bitmap(view, res);
         E.add(group, view, 0);
+        /* as the overlay's: an enabled group takes the focus when no view has it (no aircraft type yet), and
+         * on close hands it to GlobalDialogLayer, which swallows every button (2026-12-20). The popup's
+         * keys come through our filter, not the UI's focus. */
+        E.set_enabled(group, 0);
         E.add(root, group, 0);
         g_pop_parent = root;
         g_pop_group = group; g_pop_view = view; g_pop_raw = raw; g_pop_pm = pm;
@@ -530,7 +536,7 @@ static void popup_apply(void *arg) {
     }
     /* torn (the app wrote meanwhile): the next frame is copied whole */
     __atomic_store_n(&g_pop_have, tg_popup_end(hd, seq) ? seq : 0, __ATOMIC_RELAXED);
-    { void (*top)(void *, void *) = dlsym(RTLD_DEFAULT, "CoreGroup__RestackTop");
+    { void (*top)(void *, void *) = (void (*)(void *, void *))tg_sym("CoreGroup__RestackTop");
       if (top) top(g_pop_parent, g_pop_group); }
     XRect dirty = { a.x0, a.y0, a.x1, a.y1 };
     E.invalidate(g_pop_group, dirty);
@@ -744,7 +750,7 @@ static void *g_badge_spare;   /* a bitmap a failed construction left: the retry 
 static void badge_load(void) {
     static char text[65536];
     char p[300];
-    snprintf(p, sizeof p, "%s/%s", TG_PATH_CURRENT, TG_FILE_SETTINGS);
+    snprintf(p, sizeof p, "%s/%s", tgc_current_dir(), TG_FILE_SETTINGS);
     if (tg_status_read(p, text, sizeof text) < 0) return;
     badge_decl decl[BADGE_SOURCES_MAX];
     g_nbsrc = badge_declarations(text, decl);
@@ -781,8 +787,8 @@ static long tap_vst(void *self) { return tap_passes() ? g_real_vst_toggle(self) 
 static long tap_vlv(void *self) { return tap_passes() ? g_real_vlv_toggle(self) : 0; }
 
 static void tap_hook(void) {
-    g_vst_instance = (void *(*)(void))dlsym(RTLD_DEFAULT, DT_SYM_VST_INSTANCE);
-    g_vst_state = (int (*)(void *))dlsym(RTLD_DEFAULT, DT_SYM_VST_STATE);
+    g_vst_instance = (void *(*)(void))tg_sym(DT_SYM_VST_INSTANCE);
+    g_vst_state = (int (*)(void *))tg_sym(DT_SYM_VST_STATE);
     dt_slot slots[] = {
         { DT_SYM_VST_TOGGLE, (void *)tap_vst, (void **)&g_real_vst_toggle },
         { DT_SYM_VLV_TOGGLE, (void *)tap_vlv, (void **)&g_real_vlv_toggle },
@@ -927,7 +933,7 @@ static volatile int g_bg_want;       /* worker: suppress the background (lease w
 
 static int ui_load(void) {
     if (g_u_ok >= 0) return g_u_ok;
-#define S(f, n) (*(void **)&U.f = dlsym(RTLD_DEFAULT, n))
+#define S(f, n) (*(void **)&U.f = tg_sym(n))
     g_u_ok = S(count_views, "CoreGroup_CountViews") && S(view_at, "CoreGroup_GetViewAtIndex") &&
              S(get_visible, "CoreGroup_OnGetVisible") &&
              S(vmt_osd, "__vmt_DuOSDOALayer") && S(vmt_dialogs, "__vmt_DuGlobalDialogsGlobalDialogLayer") &&
@@ -1191,7 +1197,7 @@ static void *worker(void *arg) {
     for (;;) {
         nanosleep(&ts, NULL);
         if (sound_fd >= 0) {
-            if (!sound_play) sound_play = (ui_sound_player)dlsym(RTLD_DEFAULT, "buzzer_play");
+            if (!sound_play) sound_play = (ui_sound_player)tg_sym("buzzer_play");
             if (!sound_play && !sound_warned) {
                 TG_LOG(H, TG_WARN, "button sounds: buzzer_play unavailable");
                 sound_warned = 1;
@@ -1236,7 +1242,7 @@ static void *worker(void *arg) {
         int plane = g_gui_plane;
         void *h = g_gui_handle;
         if (plane < 0 || !h) continue;          /* GUI has not pushed a frame yet */
-        if (!bset) bset = (blending_set_fn)dlsym(RTLD_DEFAULT, "duss_hal_display_plane_blending_set");
+        if (!bset) bset = (blending_set_fn)tg_sym("duss_hal_display_plane_blending_set");
         if (!bset) { TG_LOG(H, TG_ERROR, "gui_hide: no blending_set"); ts.tv_sec = 1; continue; }
         /* stock GUI blending: per-pixel alpha, gfx0 order 2, gfx1 order 1. A lease below 255 sets
          * a global alpha instead; at 255 the plane keeps per-pixel alpha, because with the global
@@ -1295,7 +1301,7 @@ static int api_ui_post(void (*fn)(void *), void *arg) {
 typedef int (*process_signals_fn)(void);
 __attribute__((visibility("default"))) int EwProcessSignals(void) {
     static process_signals_fn real;
-    if (!real) real = (process_signals_fn)dlsym(RTLD_NEXT, "EwProcessSignals");
+    if (!real) real = (process_signals_fn)tg_sym_next("EwProcessSignals", (const void *)EwProcessSignals);
     int r = real ? real() : 0;
     if (__atomic_load_n(&g_uiq_pending, __ATOMIC_ACQUIRE)) {
         pthread_mutex_lock(&g_uiq_mu);
@@ -1336,7 +1342,7 @@ int tg_mod_init(const tg_host *host) {
     tg_mod_changed(TG_CHANGED_CONFIG);
     tap_hook();
 
-    push_frame_fn real = (push_frame_fn)dlsym(RTLD_NEXT, "duss_hal_display_push_frame");
+    push_frame_fn real = (push_frame_fn)tg_sym_next("duss_hal_display_push_frame", (const void *)duss_hal_display_push_frame);
     if (!real) {
         TG_LOG(H, TG_WARN, "push_frame not found; frame count and GUI hide unavailable");
     } else {

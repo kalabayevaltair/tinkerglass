@@ -1,14 +1,13 @@
 <script lang="ts">
   import { app } from "#web/app.svelte.ts";
   import { devPath } from "#core/contract.ts";
-  import { collectReport } from "#core/report.ts";
+  import ReportButtons from "./ReportButtons.svelte";
 
   let source = $state<"tinkerglass" | "bridge" | "pc">("tinkerglass");
   let comp = $state("all");
   let level = $state<"all" | "warn">("all");
   let follow = $state(false);
   let text = $state("");
-  let copied = $state(false);
 
   async function load() {
     if (source === "pc") { text = app.lines.join("\n"); return; }
@@ -30,28 +29,6 @@
   const shown = $derived(source === "pc" ? lines : lines.filter((l) =>
     (comp === "all" || l.includes(` ${comp}[`)) && (level === "all" || / [WE] /.test(l.slice(24, 28)))));
 
-  /** Every log, whole and unfiltered (not just what this page shows), as JSON. The bridge's
-   *  logs and the state files need a root shell: ADB for this one step. */
-  async function report(): Promise<string> {
-    const r = await app.adb((dev) => collectReport(dev, {
-      client: `web ${app.bundle?.meta.version ?? "?"} (${app.bundle?.meta.git ?? "?"})`,
-      firmware: app.fw?.version ?? null, status: app.status, host: app.hostLog,
-    }));
-    return JSON.stringify(r, null, 2);
-  }
-  async function copy() {
-    try { await navigator.clipboard.writeText(await report()); copied = true; setTimeout(() => (copied = false), 2000); }
-    catch { app.error = "copy failed; use Download instead"; }
-  }
-  async function download() {
-    try {
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(new Blob([await report()], { type: "application/json" }));
-      a.download = `tinkerglass-report-${Date.now()}.json`;
-      a.click();
-      URL.revokeObjectURL(a.href);
-    } catch (e) { app.error = `report: ${e instanceof Error ? e.message : e}`; }
-  }
 </script>
 
 <div class="card">
@@ -76,8 +53,7 @@
   </div>
   <pre class="log">{shown.join("\n") || "(empty)"}</pre>
   <div class="row">
-    <button onclick={copy}>{copied ? "Copied" : "Copy report"}</button>
-    <button onclick={download}>Download report</button>
+    <ReportButtons />
     <span class="small muted">The report has the status, the goggles' logs and this computer's log in full (all components and levels, not just what is shown here); it contains no serial numbers.</span>
   </div>
 </div>

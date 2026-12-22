@@ -18,11 +18,11 @@ Already cached archives remain available offline. The topic is an opt-in label, 
 ## Running
 
 ```sh
-./tg mod proxy [--proxy-port=8787] [--host=127.0.0.1] [--proxy-dir=<dir>] [--proxy-config=<file>]
+tg mod proxy [--proxy-port=8787] [--host=127.0.0.1] [--proxy-dir=<dir>] [--proxy-config=<file>]
 node host/proxy/src/main.ts [--port=8787] [--host=127.0.0.1] [--dir=<dir>] [--config=<file>] [--prefix=<path>]
 ```
 
-- `./tg web --local-proxy` runs one with the dev server (same `--proxy-*` options); plain `./tg web` starts none and
+- `tg web --local-proxy` runs one with the dev server (same `--proxy-*` options); plain `tg web` starts none and
   passes the public proxy's URL, `public_url` in [`contract/mod-proxy.json`](../contract/mod-proxy.json), as
   `VITE_TG_MOD_PROXY`.
 - Prints `mod proxy at <url>/repos`. SIGINT/SIGTERM cancel outstanding upstream requests, close open
@@ -214,6 +214,27 @@ database per variant and changed through the admin API; `yanked` is not a config
 | `adminPublicKey` | unset disables cache deletes, yank changes and token uploads (404), not uploads of verifying bundles; Ed25519 public key PEM; `TG_PROXY_ADMIN_PUBLIC_KEY` or `TG_PROXY_ADMIN_PUBLIC_KEY_FILE` (path to the PEM) also work, not both |
 | `requestsPerMinute` | 5; positive integer, per client IP |
 | `trustedProxies` | `[]`; exact IP addresses allowed to supply `CF-Connecting-IP` |
+| `discordWebhookUrl` | unset posts nothing; a `https://discord.com/api/webhooks/<id>/<token>` URL (`discordapp.com`, `ptb.` and `canary.` hosts too); `TG_PROXY_DISCORD_WEBHOOK_URL` also works, the config key wins |
+
+### Discord announcements
+
+With `discordWebhookUrl` set, the proxy posts one embed per mod to the channel:
+
+- a mod ID seen for the first time in a repository (`owner/repo`, mod ID);
+- a new version (release tag) of a mod the repository already had;
+- a mod that was untrusted and became trusted because an attestation was added (uploaded or found upstream). The
+  trust rules are the client's (`isTrusted`: built by the tinkerglass organization, or attested by a maintainer).
+
+Each announcement is posted after the release is cached, so a repeated announcement of the same release is silent. A
+trust change is announced once per variant, by the attestation upload or lookup that caused it. A new release carries
+its own trust and is not announced a second time, but other cached releases of the same archive that this attestation
+made trusted are.
+
+Only repositories that anonymous GitHub requests can read are announced, so a token that reaches a private repository
+does not leak it to the channel. Posts are sequential, retried once after a Discord rate limit (`retry-after` up to
+10 s) and never fail the request; failures are logged without the URL, which is a secret. At most 50 announcements wait
+for delivery and those older than 10 minutes are dropped, so announcements made while the webhook is down or slow are
+not posted later.
 
 ### Admin tokens
 
@@ -227,7 +248,7 @@ openssl pkey -in admin-private.pem -pubout -out admin-public.pem
 ```
 
 Set `adminPublicKey` to the public PEM in the proxy config, or set `TG_PROXY_ADMIN_PUBLIC_KEY` to its PEM contents, or `TG_PROXY_ADMIN_PUBLIC_KEY_FILE` to the PEM file's path.
-Create a JWT with `./tg mod proxy token --key=admin-private.pem`; tokens expire after one hour by default.
+Create a JWT with `tg mod proxy token --key=admin-private.pem`; tokens expire after one hour by default.
 `--expires-in=<seconds>` can shorten the lifetime (1–3600 seconds). Tokens use issuer and audience
 `tinkerglass-mod-proxy`; default scope is `attestations:write`. Use `--scope=cache:delete` for deletion-only tokens,
 or `--scope=yanks:write` for yank changes. Comma-separate multiple scopes, for example
@@ -247,20 +268,20 @@ Set `SHA256` to the lowercase 64-character artifact digest before running comman
 
 ```sh
 # Set SHA256 to the lowercase 64-character artifact digest.
-./tg mod proxy yank add --key=admin-private.pem --url=https://proxy.example \
+tg mod proxy yank add --key=admin-private.pem --url=https://proxy.example \
   --repo=owner/repo --tag=v1.2.3 --mod=example --sha256="$SHA256" --reason="superseded"
-./tg mod proxy yank remove --token="$TG_PROXY_ADMIN_TOKEN" --url=https://proxy.example \
+tg mod proxy yank remove --token="$TG_PROXY_ADMIN_TOKEN" --url=https://proxy.example \
   --repo=owner/repo --tag=v1.2.3 --mod=example --sha256="$SHA256"
-./tg mod proxy attestation add --key=admin-private.pem --url=https://proxy.example \
+tg mod proxy attestation add --key=admin-private.pem --url=https://proxy.example \
   --repo=owner/repo --tag=v1.2.3 --mod=example --sha256="$SHA256" --bundle=bundle.json
-./tg mod proxy attestation remove --token="$TG_PROXY_ADMIN_TOKEN" --url=https://proxy.example \
+tg mod proxy attestation remove --token="$TG_PROXY_ADMIN_TOKEN" --url=https://proxy.example \
   --repo=owner/repo --tag=v1.2.3 --mod=example --sha256="$SHA256" [--log-index=123456]
-./tg mod proxy drop repo --token="$TG_PROXY_ADMIN_TOKEN" --url=https://proxy.example --repo=owner/repo
-./tg mod proxy drop release --token="$TG_PROXY_ADMIN_TOKEN" --url=https://proxy.example \
+tg mod proxy drop repo --token="$TG_PROXY_ADMIN_TOKEN" --url=https://proxy.example --repo=owner/repo
+tg mod proxy drop release --token="$TG_PROXY_ADMIN_TOKEN" --url=https://proxy.example \
   --repo=owner/repo --tag=v1.2.3
-./tg mod proxy drop mod --token="$TG_PROXY_ADMIN_TOKEN" --url=https://proxy.example \
+tg mod proxy drop mod --token="$TG_PROXY_ADMIN_TOKEN" --url=https://proxy.example \
   --repo=owner/repo --tag=v1.2.3 --mod=example
-./tg mod proxy drop variant --token="$TG_PROXY_ADMIN_TOKEN" --url=https://proxy.example \
+tg mod proxy drop variant --token="$TG_PROXY_ADMIN_TOKEN" --url=https://proxy.example \
   --repo=owner/repo --tag=v1.2.3 --mod=example --sha256="$SHA256"
 ```
 

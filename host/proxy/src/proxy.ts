@@ -1,16 +1,18 @@
 import type { FileHandle } from "node:fs/promises";
 import { Readable } from "node:stream";
-import { prerelease, valid } from "semver";
-import { readModRelease } from "../../core/src/mod/release.ts";
+import { isStableTag, readModRelease } from "../../core/src/mod/release.ts";
 import { modImageType } from "../../core/src/mod/manifest.ts";
 import type { ModSource } from "../../core/src/mod/source.ts";
 import { parseAttestationBundle } from "../../core/src/mod/attestation.ts";
 import { verifyAttestation } from "../../core/src/sigstore.ts";
-import { githubMaintainers, TRUST_POLICY } from "../../core/src/mod/trust.ts";
+import {
+  assessBundle, githubMaintainers, isTrusted, NO_TRUST, TRUST_POLICY, trustSummary, type ModTrust, type TrustPolicy,
+} from "../../core/src/mod/trust.ts";
 import { bundleId, canonicalJson, logIndexes, MAX_BUNDLE_BYTES } from "./attest.ts";
 import { defaultDir, parseConfig, readConfigFile, type ProxyConfig } from "./config.ts";
 import { attestationsOf, GITHUB_HOST, makeForge, type Forge, type ForgeAsset, type ForgeRelease } from "./forge.ts";
 import { ProxyError } from "./http.ts";
+import { discordNotifier, type AnnouncementKind } from "./notify.ts";
 import { RateLimitError, RateLimiter } from "./rate-limit.ts";
 import {
   ATTESTATIONS_WRITE_SCOPE, CACHE_DELETE_SCOPE, YANKS_WRITE_SCOPE, readAdminPublicKey, verifyAdminToken,
@@ -36,7 +38,7 @@ export interface ProxyOptions {
   timeoutMs?: number;
   /** verifies a bundle uploaded without an admin token (default: Sigstore verification against the public-good root) */
   verifyUpload?: typeof verifyAttestation;
-  /** GitHub users whose attestations are stored with every archive (default: the contract's maintainers) */
+  /** GitHub users whose attestations are stored with every archive, and who make a mod trusted (default: the contract's maintainers) */
   maintainers?: readonly string[];
 }
 
@@ -54,11 +56,8 @@ const MAX_YANK_BODY_BYTES = 4096;
 
 interface Ref { host: string; path: string; key: string; url: string; forge: Forge; source: ModSource; }
 
-const stripV = (tag: string) => tag.replace(/^v/, "");
-
 function checkTag(tag: string): string {
-  if (tag.length > 64 || !/^v?\d/.test(tag) || !valid(stripV(tag)) || prerelease(stripV(tag)))
-    throw new ProxyError(400, "invalid release tag");
+  if (!isStableTag(tag)) throw new ProxyError(400, "invalid release tag");
   return tag;
 }
 
@@ -116,6 +115,9 @@ export function createProxy(options: ProxyOptions = {}): Proxy {
   const forge = makeForge({ fetch: options.fetch ?? fetch, signal: master.signal, timeoutMs: options.timeoutMs ?? 60_000, env });
   if (env.TG_PROXY_TOKEN_GITHUB_COM || env.GITHUB_TOKEN)
     log("warning: forge tokens configured; releases they can read may be exposed to anyone who can reach this unauthenticated proxy");
+  const policy: TrustPolicy = { org: TRUST_POLICY.org, maintainers: options.maintainers ?? TRUST_POLICY.maintainers };
+  const notifier = config.discordWebhookUrl === undefined ? undefined
+    : discordNotifier({ url: config.discordWebhookUrl, fetch: options.fetch ?? fetch, now, log });
   const flights = new Map<string, Promise<unknown>>();
   let closed = false;
 
@@ -170,7 +172,94 @@ export function createProxy(options: ProxyOptions = {}): Proxy {
     return res.body;
   }
 
-  async function lookup(ref: Ref, tag: string, digest: string): Promise<void> {
+  /** a variant of a cached release, with its repository's URL */
+  type Owner = Pick<ReleaseRow, "mod" | "tag" | "mod_id" | "sha256" | "manifest"> & { url: string };
+  const ownerKey = (o: Pick<ReleaseRow, "mod" | "tag" | "mod_id" | "sha256">) => `${o.mod}@${o.tag}/${o.mod_id}/${o.sha256}`;
+
+  async function trustOf(o: Owner): Promise<ModTrust> {
+    const trust = { ...NO_TRUST };
+    const path = o.mod.slice(GITHUB_HOST.length + 1);
+    const source: ModSource = { owner: path.slice(0, path.lastIndexOf("/")), repo: path.slice(path.lastIndexOf("/") + 1), url: o.url };
+    for (const id of store.bundleIds(o.sha256)) {
+      try {
+        const { roles } = await assessBundle(store.readBundle(id), source, o.tag, o.sha256, policy, verifyUpload);
+        for (const role of roles) trust[role] = true;
+      } catch (error) { log(`trust ${ownerKey(o)}: ${error instanceof Error ? error.message : error}`); }
+    }
+    return trust;
+  }
+
+  const liveOwners = (digest: string) => store.releasesByDigest(digest, GITHUB_HOST).filter((o) => o.yanked === null);
+
+  async function announce(kind: AnnouncementKind, o: Owner, trust: ModTrust) {
+    if (!notifier) return;
+    const repo = o.mod.slice(GITHUB_HOST.length + 1);
+    // the channel may have a wider audience than whoever the proxy's token lets read a private repository
+    if (!(await forge.isPublic(repo).catch(() => false))) {
+      log(`discord: not announcing ${ownerKey(o)}; the repository is not known to be public`);
+      return;
+    }
+    const manifest = JSON.parse(o.manifest) as { name?: string; summary?: string };
+    notifier.send({
+      kind, repo, url: `${o.url}/releases/tag/${encodeURIComponent(o.tag)}`, modId: o.mod_id, tag: o.tag,
+      name: manifest.name ?? o.mod_id, ...(manifest.summary ? { summary: manifest.summary } : {}), trust: trustSummary(trust),
+    });
+  }
+
+  const digestLocks = new Map<string, Promise<unknown>>();
+  /** One at a time per digest: a trust change is only attributable to the write between its two assessments. */
+  function locked<T>(digest: string, run: () => Promise<T>): Promise<T> {
+    const result = (digestLocks.get(digest) ?? Promise.resolve()).then(run);
+    const tail = result.catch(() => {}).finally(() => { if (digestLocks.get(digest) === tail) digestLocks.delete(digest); });
+    digestLocks.set(digest, tail);
+    return result;
+  }
+
+  /**
+   * Runs a change to the attestations of a digest and announces the variants it made trusted.
+   * `change` must be synchronous and recheck what it depends on, since the assessment before it awaits.
+   * `skip`: variants announced some other way; `committed`: false when `change` stored nothing.
+   */
+  function watchTrust<T>(digest: string, change: () => T,
+    options: { committed?: (result: T) => boolean; skip?: ReadonlySet<string> } = {}): Promise<T> {
+    if (!notifier) return Promise.resolve().then(change);
+    return locked(digest, async () => {
+      const before = new Set<string>();
+      try {
+        for (const o of liveOwners(digest)) if (isTrusted(await trustOf(o))) before.add(ownerKey(o));
+      } catch (error) { log(`trust ${digest}: ${error instanceof Error ? error.message : error}`); }
+      const result = change();
+      if (options.committed && !options.committed(result)) return result;
+      try {
+        for (const o of liveOwners(digest)) {
+          if (before.has(ownerKey(o)) || options.skip?.has(ownerKey(o))) continue;
+          const trust = await trustOf(o);
+          if (isTrusted(trust)) await announce("trusted", o, trust);
+        }
+      } catch (error) { log(`trust ${digest}: ${error instanceof Error ? error.message : error}`); }
+      return result;
+    });
+  }
+
+  async function announceRelease(ref: Ref, rows: ReleaseRow[], kinds: Map<string, AnnouncementKind>) {
+    if (!notifier) return;
+    // concurrent callers share one result; whoever gets here first announces it
+    const pending = [...kinds];
+    kinds.clear();
+    for (const [modId, kind] of pending) {
+      try {
+        const variants = rows.filter((row) => row.mod_id === modId).map((row) => ({ ...row, url: ref.url }));
+        const trust = { ...NO_TRUST };
+        for (const variant of variants) {
+          const found = await trustOf(variant);
+          for (const role of ["provenance", "org", "maintainer"] as const) trust[role] ||= found[role];
+        }
+        await announce(kind, variants[0], trust);
+      } catch (error) { log(`announce ${ref.key}@${rows[0]?.tag} ${modId}: ${error instanceof Error ? error.message : error}`); }
+    }
+  }
+
+  async function lookup(ref: Ref, tag: string, digest: string, skip?: ReadonlySet<string>): Promise<void> {
     // GitHub scopes attestations to a repository, so the same bytes elsewhere need a lookup of their own
     const version = store.releaseLookupGeneration(ref.key, tag, digest);
     if (version === undefined) return;
@@ -181,7 +270,9 @@ export function createProxy(options: ProxyOptions = {}): Proxy {
         for (const { bundle, githubId } of found) {
           items.set(bundleId(bundle), { text: canonicalJson(bundle), ...(githubId !== undefined ? { githubId } : {}) });
         }
-        store.finishLookup(digest, version, [...items].map(([id, item]) => ({ id, ...item })), iso(), null);
+        await watchTrust(digest,
+          () => store.finishLookup(digest, version, [...items].map(([id, item]) => ({ id, ...item })), iso(), null),
+          { committed: Boolean, ...(skip ? { skip } : {}) });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (store.finishLookup(digest, version, [], iso(), message))
@@ -190,8 +281,10 @@ export function createProxy(options: ProxyOptions = {}): Proxy {
     });
   }
 
-  async function lookupRelease(ref: Ref, tag: string, rows: ReleaseRow[]) {
-    for (const digest of new Set(rows.map((row) => row.sha256))) await lookup(ref, tag, digest);
+  /** `announced`: the release is new and announced with its own trust, so only its other owners of a digest are checked */
+  async function lookupRelease(ref: Ref, tag: string, rows: ReleaseRow[], announced = false) {
+    for (const digest of new Set(rows.map((row) => row.sha256)))
+      await lookup(ref, tag, digest, announced ? new Set(rows.filter((row) => row.sha256 === digest).map(ownerKey)) : undefined);
   }
 
   async function resolve(
@@ -200,13 +293,13 @@ export function createProxy(options: ProxyOptions = {}): Proxy {
     const cached = store.release(ref.key, tag);
     if (cached.length && !force) return cached;
     beforeUpstream();
-    const { rows, fresh } = await flight(`r:${ref.key}:${tag}`, async () => {
+    const { rows, fresh, kinds } = await flight(`r:${ref.key}:${tag}`, async () => {
       let fr: ForgeRelease;
       try { fr = upstream ?? await ref.forge.release(ref.path, tag); }
       catch (error) {
         if (cached.length && error instanceof ProxyError && error.transient) {
           log(`forge ${ref.host} unavailable, serving cached ${ref.key}@${cached[0].tag}: ${error.message}`);
-          return { rows: cached, fresh: false };
+          return { rows: cached, fresh: false, kinds: new Map<string, AnnouncementKind>() };
         }
         throw error;
       }
@@ -217,6 +310,7 @@ export function createProxy(options: ProxyOptions = {}): Proxy {
       const existing = store.release(ref.key, fr.tag);
       let rows: ReleaseRow[];
       let fresh = false;
+      const kinds = new Map<string, AnnouncementKind>();
       if (existing.length) {
         const pairs = pinned(store.releasePins(ref.key, fr.tag), fr);
         for (const { row, asset } of pairs) {
@@ -282,9 +376,13 @@ export function createProxy(options: ProxyOptions = {}): Proxy {
               sha256: digest, size: bytes.length, manifest: JSON.stringify(manifest), downloads: 0, yanked: null,
             });
           }
+          // read right before the insert, so a concurrent release of another tag cannot also count a mod as new
+          const known = new Set(store.releases(ref.key).map((r) => r.mod_id));
           fresh = store.addModRelease({ key: ref.key, host: ref.host, url: ref.url }, rows, staged, releaseImages);
-          if (fresh) log(`cached ${ref.key}@${fr.tag} (${rows.length} archives)`);
-          else {
+          if (fresh) {
+            log(`cached ${ref.key}@${fr.tag} (${rows.length} archives)`);
+            for (const row of rows) kinds.set(row.mod_id, known.has(row.mod_id) ? "new-version" : "new-mod");
+          } else {
             const concurrent = store.release(ref.key, fr.tag);
             if (!concurrent.length) throw new Error("concurrent release disappeared");
             pinned(store.releasePins(ref.key, fr.tag), fr);
@@ -299,10 +397,10 @@ export function createProxy(options: ProxyOptions = {}): Proxy {
       store.touchMod({ key: ref.key, host: ref.host, url: ref.url });
       // a new mod would otherwise have no stars until the next refresh
       if (fr.stars !== undefined) store.setStars(ref.key, fr.stars);
-      return { rows, fresh };
+      return { rows, fresh, kinds };
     });
-    // an announcement looks attestations up itself
-    if (fresh && !force) await lookupRelease(ref, tag, rows);
+    if (fresh || force) await lookupRelease(ref, tag, rows, fresh);
+    if (fresh) await announceRelease(ref, rows, kinds);
     return rows;
   }
 
@@ -461,7 +559,6 @@ export function createProxy(options: ProxyOptions = {}): Proxy {
         const upstream = await ref.forge.release(ref.path);
         try { checkTag(upstream.tag); } catch { throw new ProxyError(422, "release tag is not a stable SemVer version"); }
         const rows = await resolve(ref, upstream.tag, true, beforeUpstream, upstream);
-        await lookupRelease(ref, upstream.tag, rows);
         return jsonResponse(200, { tag: upstream.tag, repo: view(ref.key) });
       }
       if (tail.length === 2 && tail[0] === "releases") {
@@ -477,8 +574,7 @@ export function createProxy(options: ProxyOptions = {}): Proxy {
         const tag = checkTag(tail[1]);
         const ref = makeRef(host, rest.slice(0, dash));
         beforeUpstream();
-        const rows = await resolve(ref, tag, true, beforeUpstream);
-        await lookupRelease(ref, tag, rows);
+        await resolve(ref, tag, true, beforeUpstream);
         return jsonResponse(200, view(ref.key));
       }
       if (tail.length === 4 && tail[0] === "releases" && tail[2] === "mods") {
@@ -619,14 +715,17 @@ export function createProxy(options: ProxyOptions = {}): Proxy {
         if (!verdict.verified) throw new ProxyError(422, `bundle does not verify: ${verdict.error ?? "not verified"}`);
       }
     }
-    const known = new Set(store.bundleIds(digest));
-    const fresh = [...items].filter(([id]) => !known.has(id)).map(([id, text]) => ({ id, text }));
-    if (!store.variant(ref.key, tag, modId, digest)) throw new ProxyError(404, "mod variant not found");
-    if (store.releasesByDigest(digest, GITHUB_HOST).every((owner) => owner.yanked !== null))
-      throw new ProxyError(410, "release yanked");
-    if (anonymousUpload && known.size + fresh.length > MAX_ANONYMOUS_ATTESTATIONS_PER_DIGEST)
-      throw new ProxyError(413, `at most ${MAX_ANONYMOUS_ATTESTATIONS_PER_DIGEST} attestations per archive without an admin token`);
-    if (fresh.length) store.addBundles(digest, fresh);
+    await watchTrust(digest, () => {
+      // nothing may await between these checks and the write
+      const known = new Set(store.bundleIds(digest));
+      const fresh = [...items].filter(([id]) => !known.has(id)).map(([id, text]) => ({ id, text }));
+      if (!store.variant(ref.key, tag, modId, digest)) throw new ProxyError(404, "mod variant not found");
+      if (store.releasesByDigest(digest, GITHUB_HOST).every((owner) => owner.yanked !== null))
+        throw new ProxyError(410, "release yanked");
+      if (anonymousUpload && known.size + fresh.length > MAX_ANONYMOUS_ATTESTATIONS_PER_DIGEST)
+        throw new ProxyError(413, `at most ${MAX_ANONYMOUS_ATTESTATIONS_PER_DIGEST} attestations per archive without an admin token`);
+      if (fresh.length) store.addBundles(digest, fresh);
+    });
     return jsonResponse(200, attestationSet(digest));
   }
 
@@ -803,6 +902,7 @@ export function createProxy(options: ProxyOptions = {}): Proxy {
         await refreshing;
         // handlers still use the store after their upstream work was cancelled
         await Promise.allSettled([...active, ...flights.values()]);
+        if (notifier) await Promise.race([notifier.idle(), new Promise((resolve) => setTimeout(resolve, 5000).unref())]);
         store.close();
       })();
       return closing;

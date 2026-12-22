@@ -1,5 +1,5 @@
 // The bridge protocol of eyepiece-pc (../eyepiece-rpc.proto, version 4) for the web app's panel:
-// a protobuf `Envelope` behind a 4-byte big-endian length (on the USB video interface).
+// a protobuf `Envelope` behind a 4-byte big-endian length (on the link stream).
 // Only the messages the panel uses are coded here, by hand (a protobuf runtime would be the
 // largest part of the panel); wire.test.ts checks them against the bridge's nanopb code.
 

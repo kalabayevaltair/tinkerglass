@@ -1,6 +1,5 @@
-// Memory and storage of the goggles, read-only: /proc/meminfo and `df`. The device shell is an
-// old toybox without awk, so the output is parsed here.
-import { type Device } from "./device.ts";
+// Memory and storage of the goggles: /proc/meminfo and the mounts' space, read through the control
+// protocol (goggles.ts); `df` text (parseDf) only for made-up states.
 
 export interface Memory {
   totalKb: number;
@@ -25,7 +24,6 @@ export interface SystemInfo {
 }
 
 const MARK = "@@df";
-const READ = `cat /proc/meminfo; echo ${MARK}; df 2>/dev/null`;
 
 export function parseMeminfo(text: string): Memory | null {
   const kb: Record<string, number> = {};
@@ -88,11 +86,6 @@ export function parseSystemInfo(out: string): SystemInfo {
   const at = out.indexOf(MARK);
   const mem = at < 0 ? out : out.slice(0, at);
   return { memory: parseMeminfo(mem), disks: storageDisks(at < 0 ? [] : parseDf(out.slice(at + MARK.length))) };
-}
-
-/** One shell round trip, nothing is written. */
-export async function readSystemInfo(dev: Device): Promise<SystemInfo> {
-  return parseSystemInfo((await dev.sh(READ)).out);
 }
 
 /** "1.2 GB", "340 MB" from kilobytes */

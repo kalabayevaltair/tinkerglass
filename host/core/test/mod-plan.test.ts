@@ -115,6 +115,25 @@ test("marketplace plans combine checkout replacements, removals and remote addit
     null, unexpected, async () => installed, [local]), /duplicate requested mod id alpha/);
 });
 
+test("plans check mods against the connected goggles' platform, not the build's default", async () => {
+  const platform = await platformFixture();
+  const both = await fixture("alpha", "owner", "1.0.0", { platforms: { zv902: "1.0.1600", zv300: "1.0.900" } });
+  const g3 = await fixture("beta");
+  const read = async () => both;
+  const onN3 = [undefined, undefined, "zv300"] as const;
+  const plan = await planMarketplace(platform, null, [both.source], [], "01.00.0900", read, read, ...onN3);
+  assert.deepEqual(plan.plan.mods.map((mod) => mod.manifest.id), ["alpha"]);
+  await planMarketplaceUpdates(platform, snapshot([both]), [], "01.00.0900", read, read, undefined, "zv300");
+  await assert.rejects(planMarketplace(platform, null, [g3.source], [], "01.00.0900", read, async () => g3, ...onN3), /not compatible with zv300/);
+
+  const bundle: Bundle = {
+    ...platform,
+    meta: { ...platform.meta, mods: [{ manifest: both.mod.meta.manifest, files: both.mod.meta.files }] },
+    files: new Map([...platform.files, ...both.mod.files]),
+  };
+  await planLocalMods(bundle, null, ["alpha"], "01.00.0900", read, undefined, undefined, "zv300");
+});
+
 test("local RAM preview retains exact releases and explicitly replaces only selected IDs", async () => {
   const platform = await platformFixture();
   const alpha = await fixture("alpha");

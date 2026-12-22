@@ -22,7 +22,7 @@
     try {
       busy = true;
       onbusychange(true);
-      const mods = await addBrowserRepository(url, sources, app.fw?.version ?? "", app.bundle?.meta.sdk, app.allowUntrusted);
+      const mods = await addBrowserRepository(url, sources, app.fw?.version ?? "", app.bundle?.meta.sdk, app.allowUntrusted, app.fw?.platform);
       onadd(mods);
       url = "";
     } catch (e) {

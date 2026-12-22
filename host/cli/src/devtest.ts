@@ -1,11 +1,12 @@
 // tg dev test: the platform's host tests, natively where all of them can run here
 // (Linux with a C compiler), else in the container of host/dev/Dockerfile, which only provides
-// the environment (Node, pnpm, gcc). Natively elsewhere, the tests that need Linux or a C compiler
+// the environment (Node, pnpm, gcc, git). Natively elsewhere, the tests that need Linux or a C compiler
 // are reported as skipped (host/testing.ts).
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { DEV, register, ROOT } from "./registry.ts";
+import { Option } from "commander";
+import { act, dev, ROOT } from "./registry.ts";
 
 const IMAGE = "tinkerglass-dev";
 const STORE = "tinkerglass-dev-pnpm-store";   // volume: pnpm's package store, kept between runs
@@ -43,7 +44,7 @@ function native(): number {
   // which only a shell starts
   const code = run("npm run --silent test", [], true);
   if (process.platform !== "linux" || !ok("gcc", ["--version"])) {
-    process.stderr.write(`(skipped ${BRIDGE_TESTS}: needs Linux and gcc; ./tg dev test --container runs it)\n`);
+    process.stderr.write(`(skipped ${BRIDGE_TESTS}: needs Linux and gcc; tg dev test --container runs it)\n`);
     return code;
   }
   return run("bash", [BRIDGE_TESTS]) || code;
@@ -52,7 +53,7 @@ function native(): number {
 function container(): number {
   const rt = containerRuntime();
   if (!rt) throw new Error(`no container for the tests that need Linux and a C compiler: ${noRuntimeReason()}. `
-    + "./tg dev test --native runs the rest (those are reported as skipped)");
+    + "tg dev test --native runs the rest (those are reported as skipped)");
   // pnpm at package.json's version ("pnpm@12.23.0" is also what npm installs)
   const pnpm = String(JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).packageManager ?? "pnpm").split("+")[0];
   const built = run(rt, ["build", "--quiet", "--build-arg", `PNPM=${pnpm}`, "--tag", IMAGE, join(ROOT, "host/dev")]);
@@ -69,12 +70,11 @@ function container(): number {
   return run(rt, ["run", "--rm", "--tmpfs", "/tmp:exec,mode=1777", "--volume", `${ROOT}:/src:ro`, "--volume", `${STORE}:/pnpm-store`, IMAGE, "sh", "-c", script]);
 }
 
-register(`${DEV}test`, {
-  summary: "every host test: natively on Linux with a C compiler, else in the container (host/dev/Dockerfile; docker or podman); --native: here regardless (what needs Linux or a C compiler is skipped), --container: in the container",
-  usage: "tg dev test [--native|--container]",
-  run: (a) => {
-    if (a.flags.has("native")) return native();
-    if (a.flags.has("container") || !nativeComplete()) return container();
+dev.command("test").description("every host test: natively on Linux with a C compiler, else in the container (host/dev/Dockerfile; docker or podman)")
+  .addOption(new Option("--native", "run here regardless (what needs Linux or a C compiler is skipped)").conflicts("container"))
+  .addOption(new Option("--container", "run in the container").conflicts("native"))
+  .action(act<{ native?: boolean; container?: boolean }>(({ opts }) => {
+    if (opts.native) return native();
+    if (opts.container || !nativeComplete()) return container();
     return native();
-  },
-});
+  }));

@@ -11,15 +11,12 @@
  *   client NAME usb-try        acquire USB_HOST, print status, release if ok
  *   client NAME usb-hold       acquire USB_HOST, print samples/events until killed (no keepalive)
  *   client NAME usb-keep MS N  acquire USB_HOST, send N keepalives every MS ms, then release
- *   client NAME lock-video     hold flock(LOCK_EX) on $TG_RUN_ROOT/video.lock until killed
- *   client NAME try-lock-video try flock(LOCK_EX|LOCK_NB) on $TG_RUN_ROOT/video.lock once
- *   client NAME usb-backpressure fill socket with IMU samples + queued reply, then let USB expire
+ *   client NAME usb-backpressure fill socket with replies, then let USB expire
  *
  * Prints one line per result ("ok …", "samples …", "status …") on stdout.
  */
 #include <fcntl.h>
 #include <signal.h>
-#include <sys/file.h>
 
 #include "tg_hub.h"
 
@@ -180,26 +177,6 @@ int main(int argc, char **argv) {
         }
         printf("usb_release %d\n", tg_hub_usb_release(fd));
         tg_hub_close(fd);
-        return 0;
-    }
-    if (!strcmp(mode, "lock-video")) {
-        const char *root = getenv("TG_RUN_ROOT");
-        char p[256];
-        snprintf(p, sizeof p, "%s/%s", root && *root ? root : TG_PATH_RUN, TG_FILE_VIDEO_LOCK);
-        int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-        if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) < 0) { printf("lock failed\n"); return 2; }
-        printf("locked\n");
-        for (;;) pause();
-    }
-    if (!strcmp(mode, "try-lock-video")) {
-        const char *root = getenv("TG_RUN_ROOT");
-        char p[256];
-        snprintf(p, sizeof p, "%s/%s", root && *root ? root : TG_PATH_RUN, TG_FILE_VIDEO_LOCK);
-        int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-        if (fd < 0) { printf("open failed\n"); return 2; }
-        if (flock(fd, LOCK_EX | LOCK_NB) < 0) { printf("busy\n"); close(fd); return 1; }
-        printf("locked\n");
-        close(fd);
         return 0;
     }
     if (!strcmp(mode, "usb-backpressure")) {

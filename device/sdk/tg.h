@@ -4,7 +4,8 @@
  * A mod that runs inside dji_glasses is a shared library built against bionic
  * (Android NDK, API 28). It must:
  *   - declare itself with TG_MOD("<id>");
- *   - export `int tg_mod_init(const tg_host *host)`, called once by the loader,
+ *   - export `int tg_mod_init(const tg_host *host)` with default visibility (mods
+ *     build with -fvisibility=hidden), called once by the loader,
  *     in preload order, before dji_glasses' main();
  *   - not use constructors for setup (their order relative to the loader is not
  *     defined); do everything in tg_mod_init;

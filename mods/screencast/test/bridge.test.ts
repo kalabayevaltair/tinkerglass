@@ -22,13 +22,13 @@ const BIN = join(TMP, "bridge");
 const DRONE = join(TMP, "drone");
 before(() => {
   const cc = ["-O1", "-Wall", "-Wextra", "-Werror", "-std=gnu11", "-pthread", "-I", resolve(HERE, "../bridge"),
-    "-I", join(ROOT, "device/lib/usbvideo"), "-I", join(ROOT, "device/sdk")];
+    "-I", join(ROOT, "device/sdk")];
   execFileSync("cc", [...cc, "-o", BIN, resolve(HERE, "bridge_test.c"), resolve(HERE, "../bridge/net.c"), resolve(HERE, "../bridge/net_ask.c")]);
   execFileSync("cc", [...cc, "-o", DRONE, resolve(HERE, "drone_test.c")]);
 });
 after(() => rmSync(TMP, { recursive: true, force: true }));
 
-test("a stale HELO, a refused request and a changed request; the interface and STAT's interval", () => {
+test("a stale HELO, a refused request and a changed request; the link stream and STAT's interval", () => {
   assert.equal(execFileSync(BIN, { timeout: 30000, stdio: ["ignore", "pipe", "ignore"] }).toString().trim(), "screencast bridge ok");
 });
 

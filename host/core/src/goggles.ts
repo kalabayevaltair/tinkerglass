@@ -1,29 +1,30 @@
-// What the web app asks of the goggles in normal use (status, settings, files, logs, memory and
-// storage), over either way there: the control link (control 0 of the tinkerglass USB mode; no
-// ADB) or ADB (before an install, while the mods are stopped, and for `tg`). Installs, starting
-// and stopping, start at power-on and the developer tools need ADB and do not go through here.
+// What the web app and `tg` ask of the goggles (status, settings, files, logs, memory, storage,
+// changes and developer tools), always through the control protocol: on a link interface of the
+// tinkerglass USB mode, or over ADB from the host's own server (adblink.ts).
 import { device as contract, devPath } from "./contract.ts";
-import { shq, type Device } from "./device.ts";
-import { getConfig, setConfig } from "./install.ts";
-import { Capability, FILE_CHUNK, settings, type ControlLink } from "./link.ts";
-import { parseSystemInfo, readSystemInfo, type SystemInfo } from "./sysinfo.ts";
-import { log as tgdLog, status as tgdStatus, type TgdStatus } from "./tgd.ts";
-
+import type { Device, ShellResult } from "./device.ts";
+import { Code, FILE_CHUNK, LinkError, READ_MAX, settings, type ControlLink } from "./link.ts";
+import { parseMeminfo, storageDisks, type SystemInfo } from "./sysinfo.ts";
+import { fromLink, type TgdStatus } from "./tgd.ts";
 export interface SetResult {
   /** every setting of the mod, as stored (checked against the schema, defaults filled in) */
   config: Record<string, string>;
   /** a changed setting is not live: the UI shows it after a reload */
   reload: boolean;
+  /** the goggles started that reload (asked for with `apply`; false when the request failed) */
+  reloading: boolean;
 }
 
 export interface Goggles {
-  readonly via: "link" | "adb";
-  /** tgd's status; null when tinkerglass is not installed */
+  /** the transport: a link interface of the USB mode, or the host's server over ADB */
+  readonly via: "usb" | "adb";
+  /** tgd's status; null when tinkerglass is not installed (nothing, not even a broken index) */
   status(): Promise<TgdStatus | null>;
-  /** every setting of a mod, defaults filled in */
+  /** every setting of a mod, defaults filled in ({} for a mod without settings) */
   getConfig(mod: string): Promise<Record<string, string>>;
-  /** change some settings; the goggles check them against the installed schema */
-  setConfig(mod: string, values: Record<string, string>): Promise<SetResult>;
+  /** change some settings; the goggles check them against the installed schema. `apply` (the
+   *  default): a changed setting that is not live reloads the running session's UI right away */
+  setConfig(mod: string, values: Record<string, string>, apply?: boolean): Promise<SetResult>;
   /** a whole file, null when there is none */
   readFile(path: string, limit?: number): Promise<Uint8Array | null>;
   /** a whole file, replaced at once (never half written); not below /system or /vendor */
@@ -45,28 +46,31 @@ function lastLines(text: string, lines: number): string {
   return all.slice(-lines).join("\n");
 }
 
-/** Over the control link: core.link answers, no ADB involved. */
+/** The goggles through a control link: either transport, the same requests. */
 export class LinkGoggles implements Goggles {
-  readonly via = "link";
+  readonly via: "usb" | "adb";
   readonly link: ControlLink;
-  constructor(link: ControlLink) { this.link = link; }
+  constructor(link: ControlLink, via: "usb" | "adb") { this.link = link; this.via = via; }
 
   async status(): Promise<TgdStatus | null> {
     const s = await this.link.status();
-    if (!s.tgd) throw new Error("the control link returned no tgd status (tgd failed on the goggles)");
-    const j = JSON.parse(s.tgd) as TgdStatus & { ok: boolean; error?: string };
-    if (!j.ok) throw new Error(j.error ?? "tgd status failed");
-    return j.installed ? j : null;
+    if (!s.tgdStatus) throw new Error("tgd did not report its status");
+    const j = fromLink(s.tgdStatus);
+    return j.installed || j.index_error ? j : null;
   }
 
   async getConfig(mod: string) {
-    return settings((await this.link.getConfig(mod)).mods.find((m) => m.mod === mod)?.values ?? []);
+    try {
+      return settings((await this.link.getConfig(mod)).mods.find((m) => m.mod === mod)?.values ?? []);
+    } catch (e) {
+      if (e instanceof LinkError && e.code === Code.NOT_FOUND) return {};
+      throw e;
+    }
   }
 
-  async setConfig(mod: string, values: Record<string, string>): Promise<SetResult> {
-    // apply: a setting that is not live reloads the UI right away, on the goggles' side
-    const r = await this.link.setConfig(mod, values, true);
-    return { config: { ...(await this.getConfig(mod)), ...settings(r.values) }, reload: r.reloadNeeded };
+  async setConfig(mod: string, values: Record<string, string>, apply = true): Promise<SetResult> {
+    const r = await this.link.setConfig(mod, values, apply);
+    return { config: { ...(await this.getConfig(mod)), ...settings(r.values) }, reload: r.reloadNeeded, reloading: r.reloading };
   }
 
   readFile(path: string, limit?: number) { return this.link.readWhole(path, limit); }
@@ -101,45 +105,74 @@ export class LinkGoggles implements Goggles {
 
   async systemInfo(): Promise<SystemInfo> {
     const mem = await this.link.readWhole("/proc/meminfo", 64 * 1024);
-    const df = this.link.can(Capability.FILES) ? await this.link.diskUsage() : "";
-    return parseSystemInfo(`${mem ? new TextDecoder().decode(mem) : ""}@@df\n${df}`);
+    const mounts = await this.link.diskUsage();
+    const disks = mounts.map((m) => ({ device: m.device, mount: m.path, totalKb: m.totalKb, usedKb: m.usedKb, freeKb: m.availKb }));
+    return { memory: parseMeminfo(mem ? new TextDecoder().decode(mem) : ""), disks: storageDisks(disks) };
+  }
+
+  /** A `Device` view backed by this link (ShellExec + ReadFile + WriteFile), so screenshots, keys,
+   *  UI automation and file pulls run identically over the USB link and ADB. */
+  device(reconnect?: () => Promise<LinkGoggles>): LinkDevice {
+    return new LinkDevice(this, reconnect);
   }
 }
 
-/** Over ADB: a root shell and adb sync. */
-export class AdbGoggles implements Goggles {
-  readonly via = "adb";
-  readonly dev: Device;
-  constructor(dev: Device) { this.dev = dev; }
-
-  status() { return tgdStatus(this.dev); }
-  getConfig(mod: string) { return getConfig(this.dev, mod); }
-  setConfig(mod: string, values: Record<string, string>) { return setConfig(this.dev, mod, values); }
-
-  async readFile(path: string, limit?: number): Promise<Uint8Array | null> {
-    if ((await this.dev.sh(`[ -e ${shq(path)} ]`)).code !== 0) return null;
-    return this.dev.pull(path, limit);
+export class LinkDevice implements Device {
+  private g: LinkGoggles;
+  private relink?: () => Promise<LinkGoggles>;
+  constructor(g: LinkGoggles, reconnect?: () => Promise<LinkGoggles>) {
+    this.g = g;
+    this.relink = reconnect;
   }
-
-  async writeFile(path: string, data: Uint8Array) {
-    if (/^\/(system|vendor)(\/|$)/.test(path)) throw new Error(`${path}: /system and /vendor change only through an install`);
-    await this.dev.sh(`mkdir -p ${shq(path.replace(/\/[^/]*$/, "") || "/")}`);
-    await this.dev.push(`${path}.part`, data, 0o644);
-    const r = await this.dev.sh(`mv -f ${shq(`${path}.part`)} ${shq(path)}`);
-    if (r.code !== 0) throw new Error(`cannot write ${path}: ${r.out.trim()}`);
+  get label() { return this.g.via === "usb" ? "USB link" : "ADB control link"; }
+  get goggles() { return this.g; }
+  sh(cmd: string): Promise<ShellResult> { return this.g.link.shellExec(cmd); }
+  push(path: string, data: Uint8Array): Promise<void> { return this.g.writeFile(path, data); }
+  async pull(path: string): Promise<Uint8Array> {
+    const b = await this.g.readFile(path, READ_MAX + 1);
+    if (!b) throw new Error(`no such file: ${path}`);
+    if (b.length > READ_MAX) throw new Error(`${path} is larger than ${READ_MAX >> 20} MiB: not pulled`);
+    return b;
   }
-
-  async removeFile(path: string) {
-    await this.dev.sh(`rm -f ${shq(path)}`);
+  async reconnect(): Promise<void> {
+    if (this.relink) this.g = await this.relink();
   }
-
-  async tail(path: string, lines: number) {
-    return lastLines((await this.dev.sh(`tail -n ${lines} ${shq(path)} 2>/dev/null`)).out, lines);
-  }
-
-  log(lines: number) { return tgdLog(this.dev, lines); }
-  systemInfo() { return readSystemInfo(this.dev); }
 }
 
 /** A mod's data file on the goggles (data/<mod>/<file>). */
 export const dataPath = (mod: string, file: string) => devPath("data", `${mod.replace(/^core\./, "")}/${file}`);
+
+/** Joins a log history read after the Subscribe to its live lines. The server starts the live
+ *  lines where the log ended when it took the Subscribe, so only lines written before the history
+ *  read came both ways: a run of first live lines equal to the history's last lines. Live lines
+ *  that could still be that run are held until it is decided; every other line, repeats included,
+ *  is shown. */
+export class LogJoin {
+  private readonly history: string[];
+  private held: string[] = [];
+  /** history indexes where the held lines may start; null once decided */
+  private starts: number[] | null;
+
+  constructor(history: string[]) {
+    this.history = history;
+    this.starts = history.length ? history.map((_, i) => i) : null;
+  }
+
+  /** The lines to show now for one live line. */
+  push(line: string): string[] {
+    if (!this.starts) return [line];
+    const n = this.held.length;
+    this.starts = this.starts.filter((i) => this.history[i + n] === line);
+    if (!this.starts.length) {
+      this.starts = null;
+      return [...this.held.splice(0), line];
+    }
+    this.held.push(line);
+    // a run that reached the history's end is the overlap: dropped
+    if (this.starts.some((i) => i + n + 1 === this.history.length)) {
+      this.starts = null;
+      this.held = [];
+    }
+    return [];
+  }
+}

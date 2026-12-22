@@ -16,11 +16,16 @@ int main(void) {
     CHECK(tutorial_clear(obj, NULL) == 0 && !memcmp(obj, before, sizeof obj), "no code: the object is left alone");
     CHECK(tutorial_clear(NULL, code) == 0, "no object");
 
-    code[10] = 0xf9401e60u; code[11] = 0xb40004a0u;
-    CHECK(tutorial_clear(obj, code) == 0x78, "says what was there");
-    CHECK(obj[TUTORIAL_STATE / 8] == 0, "the pointer is clear");
-    obj[TUTORIAL_STATE / 8] = 0x78;
-    CHECK(!memcmp(obj, before, sizeof obj), "and nothing else has changed");
+    static const uint32_t use[][2] = { { 0xf9401e60u, 0xb40004a0u }, { 0xf9401c00u, 0xb40000e0u } };   /* Goggles 3, N3 */
+    for (int i = 0; i < 2; i++) {
+        code[10] = use[i][0]; code[11] = use[1 - i][1];
+        CHECK(tutorial_clear(obj, code) == 0 && !memcmp(obj, before, sizeof obj), "half of each: the object is left alone");
+        code[11] = use[i][1];
+        CHECK(tutorial_clear(obj, code) == 0x78, "says what was there");
+        CHECK(obj[TUTORIAL_STATE / 8] == 0, "the pointer is clear");
+        obj[TUTORIAL_STATE / 8] = 0x78;
+        CHECK(!memcmp(obj, before, sizeof obj), "and nothing else has changed");
+    }
     if (!fails) printf("OK\n");
     return fails != 0;
 }

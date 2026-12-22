@@ -1,7 +1,7 @@
 <script lang="ts">
   // Remote: the goggles' UI as a screenshot, with the buttons laid over it like
   // on the hardware (5-way joystick + BACK, bottom right). Same calls as
-  // `tg snap` / `tg key` (host core), so what works here works for agents.
+  // `tg dev snap` / `tg dev key` (host core), so what works here works for agents.
   import { onDestroy } from "svelte";
   import { app } from "#web/app.svelte.ts";
   import { pressKeys, type KeyName } from "#core/input.ts";
@@ -28,11 +28,11 @@
   }
 
   async function refresh(scale = 2) {
-    if (!app.dev) return;
+    if (!app.g) return;
     busy = true;
     const t0 = performance.now();
     try {
-      const s = await serial(() => screenshot(app.dev!, { scale }));
+      const s = await serial(() => screenshot(app.g!.device(), { scale }));
       draw(s);
       shot = { w: s.w, h: s.h, at: Date.now(), ms: Math.round(performance.now() - t0) };
       note = null;
@@ -43,11 +43,11 @@
   }
 
   async function press(k: KeyName) {
-    if (!app.dev) return;
+    if (!app.g) return;
     pressed = k;
     setTimeout(() => { if (pressed === k) pressed = null; }, 260);
     try {
-      await serial(() => pressKeys(app.dev!, [k]));
+      await serial(() => pressKeys(app.g!.device(), [k]));
       if (!live) setTimeout(() => void refresh(), 350);
     } catch (e) { note = e instanceof Error ? e.message : String(e); }
   }
@@ -61,9 +61,9 @@
   function toggleLive() { live = !live; if (live) void loop(); }
 
   async function save() {
-    if (!app.dev) return;
+    if (!app.g) return;
     try {
-      const s = await serial(() => screenshot(app.dev!, { scale: 1 }));
+      const s = await serial(() => screenshot(app.g!.device(), { scale: 1 }));
       const c = document.createElement("canvas");
       c.width = s.w; c.height = s.h;
       c.getContext("2d")?.putImageData(new ImageData(new Uint8ClampedArray(s.rgba.buffer as ArrayBuffer, s.rgba.byteOffset, s.rgba.byteLength), s.w, s.h), 0, 0);
@@ -86,7 +86,7 @@
     void press(k);
   }
 
-  $effect(() => { if (app.dev && canvas && !shot && !note) void refresh(); });
+  $effect(() => { if (app.g && canvas && !shot && !note) void refresh(); });
   onDestroy(() => { alive = false; live = false; });
 
   const age = $derived(shot ? `${shot.w}×${shot.h} · ${shot.ms} ms` : "");
@@ -136,7 +136,7 @@
       </div>
     </div>
   </div>
-  <p class="small muted">The goggles' menu layer as the UI draws it (the video plane is not captured). Click into the picture to use the keyboard: arrows, Enter = press, Backspace = back. Agents use the same calls: <code>./tg key DOWN OK --snap=ui.png</code>.</p>
+  <p class="small muted">The goggles' menu layer as the UI draws it (the video plane is not captured). Click into the picture to use the keyboard: arrows, Enter = press, Backspace = back. Agents use the same calls: <code>tg dev key DOWN OK --snap=ui.png</code>.</p>
 </div>
 
 <style>

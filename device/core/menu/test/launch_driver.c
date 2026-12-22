@@ -6,6 +6,7 @@
  *   put <line>    a writer's request
  *   from <writer> <line>   that writer's request (the console is "settings", its key core.display's "display")
  *   race <line>   a writer's request, left while the next take reads one
+ *   shrink <w> <h> <maxw> <maxh> <RRGGBBAA>...   scales that icon: "<w> <h> <RRGGBBAA>..."
  *   take          one turn of the worker; "taken"
  *   stale         what the UI's start does: drop all there is, unread; "taken"
  * SPDX-License-Identifier: AGPL-3.0-or-later */
@@ -71,7 +72,7 @@ int main(int argc, char **argv) {
     snprintf(g_launch, sizeof g_launch, "%s", argv[1]);
     snprintf(g_app, sizeof g_app, "%s", argv[2]);
     build_app_env();
-    char line[1100];
+    static char line[128 * 1024];   /* a 104x104 icon is one line */
     while (fgets(line, sizeof line, stdin)) {
         line[strcspn(line, "\n")] = 0;
         if (!strncmp(line, "line ", 5)) {
@@ -84,6 +85,19 @@ int main(int argc, char **argv) {
             int on = -1;
             for (int i = 0; i < g_nslots; i++) if (!strcmp(g_slots[i].id, line + 5)) on = in_more_menu(&g_slots[i]);
             printf("more %d\n", on);
+        } else if (!strncmp(line, "shrink ", 7)) {
+            char *save = NULL, *t = strtok_r(line + 7, " ", &save);
+            int n[4] = { 0 };
+            for (int i = 0; i < 4 && t; i++, t = strtok_r(NULL, " ", &save)) n[i] = atoi(t);
+            for (int i = 0; t; i++, t = strtok_r(NULL, " ", &save)) {
+                unsigned long v = strtoul(t, NULL, 16);
+                for (int c = 0; c < 4; c++) g_icon_buf[i * 4 + c] = (unsigned char)(v >> (24 - 8 * c));
+            }
+            shrink_icon(g_icon_buf, &n[0], &n[1], n[2], n[3]);
+            printf("%d %d", n[0], n[1]);
+            for (int i = 0; i < n[0] * n[1]; i++)
+                printf(" %02x%02x%02x%02x", g_icon_buf[i * 4], g_icon_buf[i * 4 + 1], g_icon_buf[i * 4 + 2], g_icon_buf[i * 4 + 3]);
+            printf("\n");
         } else if (!strncmp(line, "put ", 4)) put(line + 4);
         else if (!strncmp(line, "from ", 5) && strchr(line + 5, ' ')) {
             char *writer = line + 5, *rest = strchr(writer, ' ');

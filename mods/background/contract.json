@@ -1,0 +1,12 @@
+{
+  "$comment": "The background mod's own values. docs/mods.md \"A mod's own contract\".",
+"stock": {
+    "$comment": "The picture file the stock UI loads for the home background (open/stat of <dir>/<picture> is redirected). The N3's firmware ships it as the bright variant only; the G3's as the plain name.",
+    "picture": { "zv902": "background_disconnect.jpg", "zv300": "background_disconnect_bright.jpg" }
+  },
+  "live": {
+    "$comment": "Live refresh of the home screen's background bitmap (DuBackground::BackgroundImage): the bitmap getter's symbol name is per-platform (ZV902Resources… on the Goggles 3, ZV300Resources… on the N3's otherwise identical UI library), the reload call is the same on both. Resolved with tg_sym (SDK 1.5.0): the N3 loads the UI library RTLD_LOCAL, where dlsym(RTLD_DEFAULT) finds nothing; on the Goggles 3 tg_sym answers through dlsym first, as before. A missing getter (an unknown firmware) only costs the live refresh: the new picture shows after the next UI start.",
+    "get_bitmap": { "zv902": "ZV902Resources_GetBackgroundExternalBitmap", "zv300": "ZV300Resources_GetBackgroundExternalBitmap" },
+    "reload": "DuBitmapExternBitmap_Reload"
+  }
+}

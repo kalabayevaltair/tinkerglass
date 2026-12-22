@@ -5,7 +5,7 @@ import { sha256Hex } from "../../core/src/bundle.ts";
 import { device } from "../../core/src/contract.ts";
 import { writeModRelease, type ModReleaseMeta } from "../../core/src/mod/release.ts";
 import { modSource } from "../../core/src/mod/source.ts";
-import { addBrowserRepository, downloadBrowserMod, downloadSelectedMod, listKnownMods, proxyUrl, trustedMod, trustOf } from "../src/lib/mod-proxy.ts";
+import { addBrowserRepository, clearTrustCache, downloadBrowserMod, downloadSelectedMod, listKnownMods, proxyUrl, trustedMod, trustOf } from "../src/lib/mod-proxy.ts";
 import { assessBundle } from "../../core/src/mod/trust.ts";
 
 test("trust needs a verified attestation of this archive from the organization or a maintainer", async () => {
@@ -24,15 +24,18 @@ test("trust needs a verified attestation of this archive from the organization o
   const location = Object.getOwnPropertyDescriptor(globalThis, "location");
   Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("https://site.example") });
   try {
+    clearTrustCache();
     globalThis.fetch = async () => Response.json({ bundles: fixture.bundles, githubIds: [null] });
     // with the real policy that signer is neither the organization nor a listed maintainer
     assert.equal(await trustedMod(source, "v0.8.1", "doom", fixture.sha256), false);
     assert.equal(await trustedMod(modSource("https://github.com/tinkerglass-org/example"), "v0.8.1", "doom", fixture.sha256), false);
     await assert.rejects(trustedMod(source, "v0.8.1", "doom", "0".repeat(64)), /does not match the archive/);
+    clearTrustCache();
     globalThis.fetch = async () => Response.json({ bundles: [], githubIds: [] });
     assert.equal(await trustedMod(source, "v0.8.1", "doom", fixture.sha256), false);
     assert.equal((await trustOf(source, "v0.8.1", "doom", fixture.sha256, 0)).provenance, false, "no attestation count, no lookup");
   } finally {
+    clearTrustCache();
     globalThis.fetch = original;
     if (location) Object.defineProperty(globalThis, "location", location);
     else Reflect.deleteProperty(globalThis, "location");
@@ -75,6 +78,7 @@ test("marketplace UI errors hide transport terminology and preserve failure deta
     }, { status: 429, headers: { "retry-after": "42" } });
     await assert.rejects(addBrowserRepository(source.url, [], "1.0.1600", device.sdk, true), /marketplace: rate limit exceeded: .*retry in 42 seconds/);
   } finally {
+    clearTrustCache();
     globalThis.fetch = fetch;
     if (location) Object.defineProperty(globalThis, "location", location);
     else Reflect.deleteProperty(globalThis, "location");
@@ -186,7 +190,110 @@ test("add repository announces an exact tag and selects a verified variant", asy
     announcement = makeRepo("");
     await assert.rejects(addBrowserRepository(source, [], "1.0.1600", device.sdk, true), /marketplace: yanked$/);
   } finally {
+    clearTrustCache();
     globalThis.fetch = fetch;
+    if (location) Object.defineProperty(globalThis, "location", location);
+    else Reflect.deleteProperty(globalThis, "location");
+  }
+});
+
+test("trustOf caches verified results, deduplicates concurrent calls, and skips caching failures", async () => {
+  const originalFetch = globalThis.fetch;
+  const location = Object.getOwnPropertyDescriptor(globalThis, "location");
+  Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("https://tinkerglass.example") });
+  const source = modSource("https://github.com/owner/example");
+  const digest = "a".repeat(64);
+  let calls = 0;
+  let fail = false;
+  let release!: () => void;
+  let hold: Promise<void> | null = null;
+  try {
+    clearTrustCache();
+    globalThis.fetch = async () => {
+      calls++;
+      if (hold) await hold;
+      if (fail) throw new TypeError("fetch failed");
+      return Response.json({ bundles: [], githubIds: [] });
+    };
+    hold = new Promise<void>((resolve) => { release = resolve; });
+    const first = trustOf(source, "v1.0.0", "alpha", digest, 1);
+    const second = trustOf(source, "v1.0.0", "alpha", digest, 1);
+    release();
+    hold = null;
+    await Promise.all([first, second]);
+    assert.equal(calls, 1, "concurrent identical lookups share one request");
+    await trustOf(source, "v1.0.0", "alpha", digest, 1);
+    assert.equal(calls, 1, "subsequent lookup hits the cache");
+    await trustOf(source, "v1.0.0", "alpha", digest, 2);
+    assert.equal(calls, 2, "changing attestation count invalidates the cached entry");
+    await trustOf(source, "v1.0.0", "alpha", digest);
+    assert.equal(calls, 3, "omitting attestation count bypasses the cache");
+
+    fail = true;
+    const otherDigest = "b".repeat(64);
+    await assert.rejects(trustOf(source, "v1.0.0", "alpha", otherDigest, 1), /cannot reach the marketplace/);
+    fail = false;
+    await trustOf(source, "v1.0.0", "alpha", otherDigest, 1);
+    assert.equal(calls, 5, "failed lookup is not cached and retries");
+  } finally {
+    clearTrustCache();
+    globalThis.fetch = originalFetch;
+    if (location) Object.defineProperty(globalThis, "location", location);
+    else Reflect.deleteProperty(globalThis, "location");
+  }
+});
+
+test("listKnownMods bounds concurrent attestation lookups and preserves mod order", async () => {
+  const fixture = JSON.parse(readFileSync(new URL("../../core/test/fixtures/attestation-set.json", import.meta.url), "utf8"));
+  const originalFetch = globalThis.fetch;
+  const location = Object.getOwnPropertyDescriptor(globalThis, "location");
+  Object.defineProperty(globalThis, "location", { configurable: true, value: new URL("https://tinkerglass.example") });
+  const total = 15;
+  let attCalls = 0;
+  let inFlight = 0;
+  let peak = 0;
+  const manifest = {
+    schema: 3, id: "alpha", name: "Alpha", summary: "Example", version: "1.0.0",
+    platforms: { zv902: "1.0.1600" }, sdk: "^1.0.0", build: { preload: { src: ["main.c"] } },
+  };
+  const repos = Array.from({ length: total }, (_, i) => ({
+    url: `https://github.com/owner/mod-${i}`,
+    releases: [{
+      tag: "v1.0.0", releaseId: i + 1,
+      mods: {
+        [`mod_${i}`]: [{
+          assetId: i + 1, sha256: fixture.sha256, size: 10,
+          attestations: 1, manifest: { ...manifest, id: `mod_${i}`, name: `Mod ${i}` },
+        }],
+      },
+    }],
+  }));
+  try {
+    clearTrustCache();
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/repos")) return Response.json({ repos });
+      if (url.endsWith("/-/stars")) return Response.json({ stars: 4 });
+      if (url.endsWith("/downloads")) return Response.json({ downloads: 0 });
+      if (new URL(url).pathname.endsWith("/attestations")) {
+        const idx = ++attCalls;
+        if (idx > total) {
+          inFlight++;
+          if (inFlight > peak) peak = inFlight;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          inFlight--;
+        }
+        return Response.json({ bundles: fixture.bundles, githubIds: [null] });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    };
+    const result = await listKnownMods();
+    assert.equal(attCalls, total * 2);
+    assert.ok(peak > 1 && peak <= 6, `expected bounded concurrency <= 6, got ${peak}`);
+    assert.deepEqual(result.map((mod) => mod.id), Array.from({ length: total }, (_, i) => `mod_${i}`));
+  } finally {
+    clearTrustCache();
+    globalThis.fetch = originalFetch;
     if (location) Object.defineProperty(globalThis, "location", location);
     else Reflect.deleteProperty(globalThis, "location");
   }

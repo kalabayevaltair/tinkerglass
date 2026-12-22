@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { device } from "../../core/src/contract.ts";
+import { isDiscordWebhookUrl } from "./notify.ts";
 import { canonicalIp } from "./rate-limit.ts";
 
 export interface ProxyConfig {
@@ -10,6 +11,7 @@ export interface ProxyConfig {
   adminPublicKey?: string;
   requestsPerMinute: number;
   trustedProxies: string[];
+  discordWebhookUrl?: string;
 }
 
 const object = (value: unknown): value is Record<string, unknown> =>
@@ -39,7 +41,7 @@ function readAdminKeyFile(file: string): string {
 export function parseConfig(value: unknown, env: Record<string, string | undefined> = {}): ProxyConfig {
   if (value === undefined) value = {};
   if (!object(value)) throw new Error("proxy config must be a JSON object");
-  noUnknown(value, ["refreshSeconds", "maxArchiveBytes", "adminPublicKey", "requestsPerMinute", "trustedProxies"], "config");
+  noUnknown(value, ["refreshSeconds", "maxArchiveBytes", "adminPublicKey", "requestsPerMinute", "trustedProxies", "discordWebhookUrl"], "config");
   if (env.TG_PROXY_UPLOAD_TOKEN !== undefined)
     throw new Error("TG_PROXY_UPLOAD_TOKEN is no longer supported; configure TG_PROXY_ADMIN_PUBLIC_KEY");
   const refreshSeconds = value.refreshSeconds === undefined ? 3600 : value.refreshSeconds;
@@ -67,8 +69,12 @@ export function parseConfig(value: unknown, env: Record<string, string | undefin
     if (!ip) throw new Error("config trustedProxies must contain only IP addresses");
     return ip;
   });
+  const discordWebhookUrl = value.discordWebhookUrl !== undefined ? value.discordWebhookUrl : env.TG_PROXY_DISCORD_WEBHOOK_URL;
+  if (discordWebhookUrl !== undefined && (typeof discordWebhookUrl !== "string" || !isDiscordWebhookUrl(discordWebhookUrl)))
+    throw new Error("discordWebhookUrl must be a https://discord.com/api/webhooks/<id>/<token> URL");
   return {
     refreshSeconds, maxArchiveBytes, requestsPerMinute, trustedProxies,
     ...(adminPublicKey !== undefined ? { adminPublicKey } : {}),
+    ...(discordWebhookUrl !== undefined ? { discordWebhookUrl } : {}),
   };
 }
