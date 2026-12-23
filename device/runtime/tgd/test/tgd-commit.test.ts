@@ -382,6 +382,35 @@ describe("commit", () => {
     assert.ok(vendorRo(r));
   });
 
+  test("uninstall succeeds after outgoing hub --usb-restore clears usb_host marker", () => {
+    const r = makeRoot();
+    const hubScript = `#!/bin/sh\n[ "$1" = "--usb-restore" ] || exit 2\nrm -f "$TG_ROOT/data/tinkerglass/run/hub/usb_host"\nexit 0\n`;
+    tgd(r, "commit", stage(r, { version: "0.1.0", hub: hubScript }));
+    const marker = join(r.dir, "data/tinkerglass/run/hub/usb_host");
+    mkdirSync(dirname(marker), { recursive: true });
+    writeFileSync(marker, "client=bf pid=1\n");
+    const res = tgd(r, "uninstall");
+    assert.equal(res.ok, true, res.error);
+    assert.ok(!existsSync(marker), "usb_host marker cleared before uninstall");
+    assert.ok(!existsSync(join(r.dir, "vendor/tinkerglass")));
+    assert.ok(vendorRo(r));
+  });
+
+  test("uninstall refuses to remove vendor tree or usb_host marker while recovery remains unresolved", () => {
+    const r = makeRoot();
+    const failingHub = `#!/bin/sh\nexit 1\n`;
+    const v1 = tgd(r, "commit", stage(r, { version: "0.1.0", hub: failingHub })).dir;
+    const marker = join(r.dir, "data/tinkerglass/run/hub/usb_host");
+    mkdirSync(dirname(marker), { recursive: true });
+    writeFileSync(marker, "client=bf pid=1\n");
+    const res = tgd(r, "uninstall");
+    assert.equal(res.ok, false);
+    assert.match(String(res.error), /USB peripheral recovery incomplete/);
+    assert.equal(readlinkSync(join(r.dir, "vendor/tinkerglass/current")), v1);
+    assert.ok(existsSync(marker), "usb_host marker retained on failed uninstall gate");
+    assert.ok(vendorRo(r));
+  });
+
   test("a revert publishes the target's boot rc, or removes it and disarms when the target has none", () => {
     const r = makeRoot();
     const rc = join(r.dir, "vendor/tinkerglass/boot.rc");

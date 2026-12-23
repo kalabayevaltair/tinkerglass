@@ -38,6 +38,7 @@ interface Root { dir: string; env: NodeJS.ProcessEnv }
 function makeRoot(env: NodeJS.ProcessEnv = {}): Root {
   const dir = tmpDir("hub-");
   for (const d of ["run/hub", "log"]) mkdirSync(join(dir, "data/tinkerglass", d), { recursive: true });
+  mkdirSync(join(dir, "vendor"), { recursive: true });
   const run = join(dir, "data/tinkerglass/run");
   const sock = join(run, "hub/hub.sock");
   const bytes = Buffer.byteLength(sock);
@@ -644,6 +645,57 @@ describe("hub: USB host provider", () => {
     assert.equal(evSt, -8, "TG_HUB_E_TIMEOUT");
     assert.ok(evAfter >= 1 && evAfter < sent, `expected revocation while pending_n > 0 paused reads: ${out}`);
     await until(() => usbRole(r) === "peripheral" && !usbMarker(r), 3000, "peripheral restored after revocation");
+    await stopHub(h);
+  });
+
+  test("active forced lease revoked by unreadable/PC state keeps marker until peripheral + UDC restore completes", async () => {
+    const r = makeRoot({ TG_TEST_USB_SWITCH_MS: "800", TG_TEST_USB_RETRY_MS: "100", TG_TEST_USB_UDC_GRACE_MS: "500" });
+    setUsb(r, { otg_state_str: "peripheral", android0_state: "DISCONNECTED", vbus_state: "1", udc: "f9100000.usb" });
+    const h = await startHub(r);
+    const holder = client(r, "bf-act", "usb-hold");
+    await until(() => /usb role=3 /.test(holder.out()) && usbMarker(r), 3000, "forced host active");
+
+    // Role drops out of host while android0/state becomes unreadable and UDC is unbound.
+    setUsb(r, { otg_state_str: "idle", udc: "", fail: "android-err" });
+    await exited(holder.p);
+    assert.match(holder.out(), /event -5\n/, "revoked with TG_HUB_E_UNAVAILABLE");
+    assert.equal(usbMarker(r), true, "marker must stay while peripheral + UDC are not yet confirmed");
+    await until(() => usbRole(r) === "peripheral", 3000, "begin_restore drove controller to peripheral");
+    // Unbound UDC keeps marker intact until bound again.
+    await sleep(150);
+    assert.ok(usbMarker(r), "marker kept while UDC remains unbound");
+    setUsb(r, { udc: "f9100000.usb" });
+    rmSync(join(r.dir, "usb/fail"), { force: true });
+    await until(() => !usbMarker(r), 3000, "marker cleared once peripheral + UDC confirmed");
+    await stopHub(h);
+  });
+
+  test("direct IDLE -> HOST rechecks PC state after marker sync and refuses without writing HOST", async () => {
+    const r = makeRoot();
+    setUsb(r, { otg_state_str: "idle", android0_state: "DISCONNECTED", vbus_state: "1", fail: "connect-after-marker" });
+    const h = await startHub(r);
+    const out = await run(r, "bf-idle", "usb-try");
+    assert.match(out, /usb_acquire -10 resource busy/);
+    assert.deepEqual(usbLog(r), [], "never wrote HOST action after PC connected during marker sync");
+    assert.ok(!usbMarker(r), "marker cleaned up on direct-host refusal");
+    await stopHub(h);
+  });
+
+  test("usb_start refuses with TG_HUB_E_BUSY while tgd holds exclusive vendor lock", async () => {
+    const r = makeRoot();
+    setUsb(r, { otg_state_str: "peripheral", android0_state: "DISCONNECTED", vbus_state: "1", udc: "f9100000.usb" });
+    const h = await startHub(r);
+    const locker = client(r, "tgd", "lock-vendor");
+    await until(() => /locked\n/.test(locker.out()), 2000, "vendor lock held");
+    const blocked = await run(r, "bf-vlock", "usb-try");
+    assert.match(blocked, /usb_acquire -10 resource busy/);
+    assert.deepEqual(usbLog(r), [], "no OTG writes while vendor lock is held");
+    assert.ok(!usbMarker(r), "no marker created while vendor lock is held");
+    locker.p.kill("SIGKILL");
+    await exited(locker.p);
+    const ok = await run(r, "bf-vlock", "usb-try");
+    assert.match(ok, /usb_acquire 0 ok\n/);
+    await until(() => usbRole(r) === "peripheral" && !usbMarker(r), 3000, "restored after lock released");
     await stopHub(h);
   });
 

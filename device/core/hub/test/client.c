@@ -11,12 +11,14 @@
  *   client NAME usb-try        acquire USB_HOST, print status, release if ok
  *   client NAME usb-hold       acquire USB_HOST, print samples/events until killed (no keepalive)
  *   client NAME usb-keep MS N  acquire USB_HOST, send N keepalives every MS ms, then release
+ *   client NAME lock-vendor    hold flock(LOCK_EX) on $TG_ROOT/vendor until killed
  *   client NAME usb-backpressure fill socket with replies, then let USB expire
  *
  * Prints one line per result ("ok …", "samples …", "status …") on stdout.
  */
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/file.h>
 
 #include "tg_hub.h"
 
@@ -178,6 +180,15 @@ int main(int argc, char **argv) {
         printf("usb_release %d\n", tg_hub_usb_release(fd));
         tg_hub_close(fd);
         return 0;
+    }
+    if (!strcmp(mode, "lock-vendor")) {
+        const char *root = getenv("TG_ROOT");
+        char p[256];
+        snprintf(p, sizeof p, "%s/vendor", root && *root ? root : "");
+        int fd = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) < 0) { printf("lock failed\n"); return 2; }
+        printf("locked\n");
+        for (;;) pause();
     }
     if (!strcmp(mode, "usb-backpressure")) {
         int fd = open_or_die(name);

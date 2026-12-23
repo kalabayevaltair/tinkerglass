@@ -84,6 +84,34 @@ static int g_have_last_sample;
 
 static void marker_path(char *p, size_t n) { tgc_join(p, n, TG_PATH_RUN, TG_FILE_HUB_USB_HOST); }
 
+/* Acquire a non-blocking shared lock on tgd's vendor lock strictly around creating usb_host so
+ * usb_start() cannot race between tgd's marker check (rollback/uninstall/leave-ram) and the
+ * swap/unmount/delete. Returns fd >= 0 if locked, -2 in host tests without a fake vendor dir,
+ * or -1 on contention/error (errno=EBUSY when tgd holds LOCK_EX). */
+static int vendor_lock_try_shared(void) {
+    char vm[TGC_PATH_MAX];
+#ifdef TG_FLAT
+    tgc_path(vm, sizeof vm, TG_PATH_DATA_ROOT);
+#else
+    tgc_path(vm, sizeof vm, TG_PATH_VENDOR_MOUNT);
+#endif
+    int fd = open(vm, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+#ifdef TG_HOST
+        if (errno == ENOENT) return -2;
+#endif
+        return -1;
+    }
+    while (flock(fd, LOCK_SH | LOCK_NB) < 0) {
+        if (errno == EINTR) continue;
+        int e = (errno == EWOULDBLOCK || errno == EAGAIN) ? EBUSY : errno;
+        close(fd);
+        errno = e;
+        return -1;
+    }
+    return fd;
+}
+
 static void finish_to_idle(void) {
     g_forced = 0;
     g_udc_bind_tried = 0;
@@ -352,23 +380,55 @@ static int usb_start(const char *who, pid_t pid) {
         return TG_HUB_OK;
     }
 
-    /* Software-forced host mode: persist crash-recovery marker BEFORE touching OTG,
-     * then transition (peripheral ->) idle -> host. Fail closed if the marker cannot be persisted. */
-    if (write_marker(who, pid) < 0) {
+    /* Software-forced host mode: serialize marker creation against tgd rollback/uninstall/leave-ram
+     * via a shared lock on tgd's vendor lock, persist crash-recovery marker BEFORE touching OTG,
+     * then transition (peripheral ->) idle -> host. Fail closed if lock or marker fails. */
+    int vfd = vendor_lock_try_shared();
+    if (vfd == -1) {
+        if (errno == EBUSY)
+            tgc_log('W', "hub.usb", "refused %s (pid %d): install/rollback in progress (/vendor locked)", who, (int)pid);
+        else
+            tgc_log('E', "hub.usb", "refused %s (pid %d): cannot lock vendor dir: %s", who, (int)pid, strerror(errno));
+        return TG_HUB_E_BUSY;
+    }
+    int mw = write_marker(who, pid);
+    if (vfd >= 0) close(vfd);
+    if (mw < 0) {
         return TG_HUB_E_FAILED;
     }
     g_forced = 1;
 
+    int start_idle = 1;
     if (hw.role == TG_HUB_USB_IDLE) {
-        if (usb_hw_write_otg_action(USB_OTG_ACTION_HOST) < 0) {
-            tgc_log('E', "hub.usb", "failed to write host action: %s", strerror(errno));
+        usb_hw_state recheck;
+        if (usb_hw_probe(&recheck) < 0 || recheck.pc_configured) {
+            tgc_log('W', "hub.usb", "refused %s (pid %d): PC USB host attached or gadget state unreadable before host write",
+                    who, (int)pid);
             remove_marker();
             finish_to_idle();
-            return TG_HUB_E_FAILED;
+            return TG_HUB_E_BUSY;
         }
-        g_st = USB_ST_TO_HOST_WAIT;
-        g_switch_deadline = now + USB_SWITCH_MS();
-    } else {
+        if (recheck.role == TG_HUB_USB_HOST) {
+            remove_marker();
+            g_forced = 0;
+            g_st = USB_ST_ACTIVE;
+            tgc_log('I', "hub.usb", "lease granted to %s (pid %d): hardware DRP host appeared during marker sync",
+                    who, (int)pid);
+            return TG_HUB_OK;
+        }
+        if (recheck.role == TG_HUB_USB_IDLE) {
+            if (usb_hw_write_otg_action(USB_OTG_ACTION_HOST) < 0) {
+                tgc_log('E', "hub.usb", "failed to write host action: %s", strerror(errno));
+                remove_marker();
+                finish_to_idle();
+                return TG_HUB_E_FAILED;
+            }
+            g_st = USB_ST_TO_HOST_WAIT;
+            g_switch_deadline = now + USB_SWITCH_MS();
+            start_idle = 0;
+        }
+    }
+    if (start_idle) {
         if (usb_hw_write_otg_action(USB_OTG_ACTION_IDLE) < 0) {
             tgc_log('E', "hub.usb", "failed to write idle action before host: %s", strerror(errno));
             remove_marker();
@@ -462,9 +522,13 @@ static void usb_tick(int64_t now) {
         usb_hw_state hw;
         if (usb_hw_probe(&hw) < 0) return;
         if (hw.pc_configured) {
-            tgc_log('W', "hub.usb", "PC USB host attached while lease active: revoking lease");
+            tgc_log('W', "hub.usb", "PC USB host attached or gadget state unreadable while lease active: revoking lease");
             hub_drop_topic(TG_HUB_TOPIC_USB_HOST, TG_HUB_E_UNAVAILABLE);
-            if (g_forced) remove_marker();
+            g_have_last_sample = 0;
+            if (g_forced) {
+                begin_restore(now, "PC attached while lease active");
+                return;
+            }
             finish_to_idle();
             return;
         }

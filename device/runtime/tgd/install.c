@@ -186,6 +186,21 @@ static int enter_ram(char *err, size_t n) {
     return 0;
 }
 
+/* Refuse to discard or swap away a USB-aware runtime while run/hub/usb_host remains
+ * unresolved after bounded recovery via the current version's hub. 0 clear, -1 unresolved. */
+static int usb_recovery_gate(const char *root, const char *cur, char *err, size_t n) {
+    char marker[TGC_PATH_MAX];
+    PJ(marker, TG_PATH_RUN, TG_FILE_HUB_USB_HOST);
+    if (!tgc_exists(marker)) return 0;
+    char cur_hub[TGC_PATH_MAX] = "";
+    if (cur && cur[0]) snprintf(cur_hub, sizeof cur_hub, "%s/%s/%s", root, cur, TG_FILE_HUB);
+    if (cores_usb_restore(cur_hub) < 0) {
+        snprintf(err, n, "USB peripheral recovery incomplete (%s still present)", TG_FILE_HUB_USB_HOST);
+        return -1;
+    }
+    return 0;
+}
+
 /* End a RAM install (before a real install or an uninstall): stop its
  * session, stock UI back, unmount. What is on /vendor below shows again. 1: done, but init does
  * not report the stock UI running (tgd_stop_to_stock). */
@@ -196,6 +211,9 @@ static int leave_ram(char *err, size_t n) {
     if (!plat_is_tmpfs(root)) return 0;
     int stock = tgd_stop_to_stock();
     if (stock < 0) { snprintf(err, n, "the RAM session did not stop"); return -1; }
+    char cur[96] = "";
+    if (tgd_current_dir(cur, sizeof cur) < 0) cur[0] = 0;
+    if (usb_recovery_gate(root, cur, err, n) < 0) return -1;
     if (plat_umount(root) < 0) { snprintf(err, n, "cannot unmount the RAM install"); return -1; }
     tgc_log('I', "tgd", "RAM install removed");
     /* the directory below is another one */
@@ -617,14 +635,8 @@ int cmd_rollback(const char *from, const char *id, const char *to) {
     idx_free(&x);
     if (strcmp(indexed, other)) return tgd_fail("index does not match rollback target %s", other);
     if (from && tgd_stop_to_stock() < 0) return tgd_fail("session did not stop");
-    char marker[TGC_PATH_MAX], cur_hub[TGC_PATH_MAX];
-    PJ(marker, TG_PATH_RUN, TG_FILE_HUB_USB_HOST);
-    if (tgc_exists(marker)) {
-        snprintf(cur_hub, sizeof cur_hub, "%s/%s/%s", root, cur, TG_FILE_HUB);
-        if (cores_usb_restore(cur_hub) < 0)
-            return tgd_fail("USB peripheral recovery incomplete (%s still present); not rolling back to %s",
-                            TG_FILE_HUB_USB_HOST, other);
-    }
+    if (usb_recovery_gate(root, cur, why, sizeof why) < 0)
+        return tgd_fail("%s; not rolling back to %s", why, other);
     if (vendor_rw() < 0) { vendor_ro(); return rollback_result(0, cur, "cannot remount /vendor read-write"); }
     /* the target's own boot rc, as its commit published it: the replaced version's may not fit it */
     int rc_ready = g_ram ? 0 : prepare_rc(rcsrc[0] ? rcsrc : NULL);
@@ -685,7 +697,10 @@ int cmd_uninstall(int purge) {
     if (lock_vendor() < 0) return tgd_fail("cannot lock /vendor: %s", strerror(errno));
     if (tgd_stop_to_stock() < 0) return tgd_fail("session did not stop");
 
-    char err[200], root[TGC_PATH_MAX];
+    char err[200], root[TGC_PATH_MAX], cur[96] = "";
+    vendor_root(root, sizeof root);
+    if (tgd_current_dir(cur, sizeof cur) < 0) cur[0] = 0;
+    if (usb_recovery_gate(root, cur, err, sizeof err) < 0) return tgd_fail("%s; not uninstalling", err);
     int was_ram = tgd_is_ram();
     if (leave_ram(err, sizeof err) < 0) return tgd_fail("%s", err);
     g_ram = 0;

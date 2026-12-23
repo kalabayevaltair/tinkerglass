@@ -884,23 +884,28 @@ validated on hardware):
   `usb_sysfs.c`, `usb_fake.c`) for the external port `f9100000.usb` on Goggles 3 (`zv902`) only
   (disabled with `ENODEV` under `TG_FLAT` / Goggles N3; never touches internal `f9000000.usb`, which
   hosts the Sparrow2 O4 radio on buses 1–2). Before granting a lease (and again immediately before
-  writing the delayed `host` action after `idle` settles) it refuses a second holder, an incomplete
-  restore retry, or any active, connecting, or unreadable PC gadget state
+  writing the `host` action — both on the direct `idle → host` path and after the delayed `idle`
+  settle) it refuses a second holder, an incomplete restore retry, a concurrent `tgd`
+  install/rollback/uninstall/leave-ram (`LOCK_SH | LOCK_NB` on `tgd`'s vendor lock held around
+  creating `run/hub/usb_host`), or any active, connecting, or unreadable PC gadget state
   (`android0/state != DISCONNECTED`, fail-closed) with `TG_HUB_E_BUSY`. When a compliant USB-C device
   (5.1 kΩ `Rd`, e.g. a Betaflight FC) already triggered hardware DRP host mode via the M7 MCU
   (`e3tm7`) and `dji_sys`, the hub adopts it without bouncing `otg_state`. Otherwise it persists
   `run/hub/usb_host` first and transitions through `idle` (`0 → 2`), publishing `tg_hub_usb` samples
   (role, VBUS, external bus-3/4 VID:PID and `/dev/ttyACM*`). The lease requires periodic
   `TG_HUB_KEEPALIVE` (`limits.hub_usb_lease_ms`); client exit, client `SIGKILL`, watchdog expiry,
-  hub exit/crash or `tgd` session end (`cores_finish()` → bounded `cores_usb_restore()` running
-  `tinkerglass_hub --usb-restore`) all restore peripheral mode (`0 → 1`). After peripheral settles,
+  active forced-lease revocation (`hw.pc_configured`), hub exit/crash or `tgd` session end
+  (`cores_finish()` → bounded `cores_usb_restore()` running `tinkerglass_hub --usb-restore`) all
+  restore peripheral mode (`0 → 1`, or confirm `peripheral` + bound `g1/UDC` before clearing the
+  marker). After peripheral settles,
   the hub waits a short grace period (`500 ms` on device) for `init`/`tgd usb`/`tg-usbd` to bind
   `g1/UDC`, and only falls back to a direct `g1/UDC` bind (never `sys.usb.config=none`) when no
   gadget mode switch is active (`init.svc.tinkerglass_usbswitch != running` and
   `sys.usb.config` non-empty and not `"none"`). The marker stays held and restore retries with
-  backoff until both `peripheral` and a bound `g1/UDC` are confirmed; `tgd rollback` also runs
-  `cores_usb_restore()` against the outgoing hub and refuses to swap to an earlier runtime while
-  `run/hub/usb_host` remains. Never reads `/sys/kernel/debug/f9100000.usb/` (see `docs/safety.md`, I13).
+  backoff until both `peripheral` and a bound `g1/UDC` are confirmed; `tgd rollback`, `leave-ram`,
+  and `uninstall` share `usb_recovery_gate()` (`cores_usb_restore()` against the current hub) and
+  refuse to swap, unmount, or remove the runtime/marker while `run/hub/usb_host` remains. Never
+  reads `/sys/kernel/debug/f9100000.usb/` (see `docs/safety.md`, I13).
 
 ### Backgrounds
 

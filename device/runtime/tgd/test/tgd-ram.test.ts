@@ -116,6 +116,26 @@ describe("ram", () => {
     assert.equal(tgd(r, "uninstall").ok, true);
     assert.equal(remounts(r), before);
   });
+
+  test("leave-ram refuses to unmount RAM install while usb_host marker remains unresolved, then succeeds once cleared", () => {
+    const r = makeRoot();
+    tgd(r, "commit", stage(r, { version: "0.1.0" }));
+    const failingHub = `#!/bin/sh\nexit 1\n`;
+    tgd(r, "commit", stage(r, { version: "0.2.0", hub: failingHub }), "--ram");
+    const marker = join(r.dir, "data/tinkerglass/run/hub/usb_host");
+    mkdirSync(join(r.dir, "data/tinkerglass/run/hub"), { recursive: true });
+    writeFileSync(marker, "client=bf pid=1\n");
+    const blocked = tgd(r, "leave-ram");
+    assert.equal(blocked.ok, false);
+    assert.match(String(blocked.error), /USB peripheral recovery incomplete/);
+    assert.ok(tmpfs(r), "RAM tmpfs remains mounted while usb_host recovery is incomplete");
+    assert.ok(existsSync(marker), "usb_host marker retained");
+
+    rmSync(marker);
+    const ok = tgd(r, "leave-ram");
+    assert.equal(ok.ok, true, JSON.stringify(ok));
+    assert.ok(!tmpfs(r), "RAM tmpfs unmounted once marker cleared");
+  });
 });
 
 describe("tree", () => {

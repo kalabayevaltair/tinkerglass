@@ -16,8 +16,9 @@
  *   write       usb_hw_write_otg_action() fails with EIO
  *   no-settle   writes succeed and are logged, but otg_state_str stays unchanged (switch timeout)
  *   udc         usb_hw_bind_udc() fails with EIO and leaves udc empty
- *   udc-busy    usb_hw_bind_udc() defers with EBUSY (gadget switch in progress)
- *   android-err android0_state appears unreadable (fail-closed outside host mode)
+ *   udc-busy             usb_hw_bind_udc() defers with EBUSY (gadget switch in progress)
+ *   android-err          android0_state appears unreadable (fail-closed outside host mode)
+ *   connect-after-marker pc_configured becomes 1 once run/hub/usb_host exists
  */
 #ifdef TG_HOST
 #ifndef _GNU_SOURCE
@@ -95,6 +96,10 @@ int usb_hw_probe(usb_hw_state *out) {
 
     if (fail_mode("android-err")) {
         if (out->role != TG_HUB_USB_HOST) out->pc_configured = 1;
+    } else if (fail_mode("connect-after-marker")) {
+        char mp[TGC_PATH_MAX];
+        tgc_join(mp, sizeof mp, TG_PATH_RUN, TG_FILE_HUB_USB_HOST);
+        if (tgc_exists(mp)) out->pc_configured = 1;
     } else {
         usb_path(p, sizeof p, "android0_state");
         if (tgc_read(p, b, sizeof b) > 0) {
